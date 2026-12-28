@@ -45,7 +45,7 @@
     "sonner": "2.0.8",
     "tailwind-merge": "3.7.0",
     "tailwindcss": "4.3.3",
-    "vite": "7.3.6"
+    "vite": "7.3.8"
   },
   "devDependencies": {
     "@playwright/test": "1.63.0",
