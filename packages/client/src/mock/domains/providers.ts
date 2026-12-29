@@ -1,17 +1,256 @@
+import { mockFailures } from '../failures.js';
 import { MockNotFoundError } from '../errors.js';
-import { ProviderRequestOverridesSchema, type ProbeResult } from '@ferry/shared';
-import type { ProviderKey } from '@ferry/shared';
+import {
+  ProviderRequestOverridesSchema,
+  FailureOptionsSchema,
+  ProviderHealthSnapshotSchema,
+  ProviderCheckOptionsSchema,
+  providerDefinition,
+  type ProbeResult,
+} from '@ferry/shared';
+import type { CliModelCapabilities, ProviderKey } from '@ferry/shared';
+import { isCliModelVerified } from '@ferry/shared';
 import type { FerryClient } from '../../ferry-client.js';
 import type { MockDeps } from './deps.js';
 import type { MockStore } from '../types.js';
+import {
+  buildMockCliConnection,
+  mockCliProviderRows,
+  mockZenCliCredentialSource,
+  resolveMockCliModel,
+  verifyMockCliConnection,
+  MOCK_CLI_KINDS,
+} from '../cli-inventory.js';
+
+const CLI_KIND_IDS = new Set<string>(MOCK_CLI_KINDS);
 
 export function createProvidersDomain(_store: MockStore, deps: MockDeps): FerryClient['providers'] {
   const { state, rng, before, persist, emit } = deps;
   const keys = state.providerKeys;
+  const keyless = (provider: import('@ferry/shared').Provider) => {
+    const auth = providerDefinition(provider.id)?.auth;
+    return provider.keyRequired === false || auth === 'local' || auth === 'anonymous';
+  };
+  let check: import('@ferry/shared').ProviderCheckProgress = {
+    id: 'previous',
+    running: false,
+    cancelled: false,
+    results: [],
+    error: null,
+  };
+  const resume = async (id: import('@ferry/shared').ProviderId) => {
+    await before();
+    const provider = state.providers.find((item) => item.id === id);
+    if (!provider) throw new MockNotFoundError('Provider', id);
+    provider.enabled = true;
+    provider.pausedReason = null;
+    state.failureResets[id] = state.requestFailures
+      .filter((row) => row.providerId === id)
+      .map((row) => row.id);
+    emit('provider.updated', provider);
+    persist();
+    return structuredClone(provider);
+  };
   return {
+    async zenCliStatus() {
+      await before();
+      // Thin facade over the shared cached CLI connection: the discovery/credential evidence and the
+      // accumulated per-model receipts are the same ones `cliConnections` exposes. A Go credential or
+      // discovery alone never counts as proof.
+      const connection = buildMockCliConnection(state, 'opencode-cli');
+      return {
+        available: connection.install.installed,
+        version: connection.install.version,
+        executable: connection.install.executable,
+        credentialSource: mockZenCliCredentialSource(state, connection),
+        verifiedModels: connection.models
+          .filter((model) => model.billing === 'free' && isCliModelVerified(connection, model.ref))
+          .map((model) => model.ref),
+        freeModels: connection.models
+          .filter(
+            (model) =>
+              model.billing === 'free' && model.upstreamProvider === 'opencode' && !model.hidden,
+          )
+          .map((model) => ({ ref: model.ref, name: model.name })),
+      };
+    },
+    async verifyZenCli(ref) {
+      await before();
+      const connection = buildMockCliConnection(state, 'opencode-cli');
+      const isFreeZen = (model: CliModelCapabilities) =>
+        model.billing === 'free' && model.upstreamProvider === 'opencode' && !model.hidden;
+      // A legacy `opencode/<id>` ref resolves to its discovered canonical model only while the Zen CLI
+      // transport is selected; an explicit unknown or non-free target fails instead of verifying a
+      // different model, and a standard Zen API ref is never silently rerouted.
+      const requested =
+        ref === undefined ? undefined : resolveMockCliModel(state, 'opencode-cli', ref);
+      if (ref !== undefined && (requested === undefined || !isFreeZen(requested)))
+        return {
+          ok: false,
+          modelRef: ref,
+          message:
+            'The requested model is not a discovered free Zen model. Refresh detection and choose an available free model.',
+        };
+      const target =
+        requested !== undefined && isFreeZen(requested)
+          ? requested
+          : connection.models.find(isFreeZen);
+      if (!target)
+        return {
+          ok: false,
+          modelRef: ref ?? null,
+          message:
+            'No free Zen model is discovered for the installed OpenCode CLI yet. Refresh detection and retry.',
+        };
+      const result = verifyMockCliConnection(state, 'opencode-cli', target.ref);
+      // The receipt lives on the shared connection; verification never enables a surface on its own.
+      emit('cliConnections.updated', buildMockCliConnection(state, 'opencode-cli'));
+      const provider = state.providers.find((entry) => entry.id === 'opencode');
+      if (provider) emit('provider.updated', provider);
+      // Preserve the caller's requested ref (a legacy pin, profile or key entry) while the underlying
+      // proof and canonical model stay canonical.
+      return {
+        ok: result.ok,
+        modelRef: ref ?? result.modelRef ?? target.ref,
+        message: result.message,
+      };
+    },
+    startChecks: (rawOptions) => {
+      const options = ProviderCheckOptionsSchema.parse(rawOptions ?? {});
+      check = {
+        id: crypto.randomUUID(),
+        running: false,
+        cancelled: false,
+        results: state.providers
+          .filter(
+            (provider) =>
+              provider.enabled &&
+              provider.kind === 'api' &&
+              (keyless(provider) ||
+                ['valid', 'not_applicable', 'unchecked'].includes(provider.keyStatus)) &&
+              (!provider.cooldownUntil ||
+                Date.parse(provider.cooldownUntil) <= deps.clock.now().getTime()),
+          )
+          .flatMap((provider) => {
+            const model = state.models.find(
+              (model) =>
+                model.providerId === provider.id &&
+                (options.approvedCostUsd === undefined
+                  ? // Mock fixtures already classify their models' free access;
+                    // they do not carry the full production free-plan catalog.
+                    model.free && !provider.billingEnabled
+                  : !model.free || provider.billingEnabled === true),
+            );
+            return model
+              ? [
+                  {
+                    providerId: provider.id,
+                    modelRef: model.ref,
+                    ok: true,
+                    at: new Date().toISOString(),
+                    firstResponseMs: 100,
+                    completionMs: 180,
+                    sampleCount: 1 as const,
+                    paid: options.approvedCostUsd !== undefined,
+                    costUsd: 0,
+                    message:
+                      'Web preview fixture: reachable. One sample does not measure coding quality.',
+                    features:
+                      'Text generation tested; tools, structured output and multimodal compatibility require request-specific verification.' as const,
+                  },
+                ]
+              : [];
+          }),
+        error: null,
+      };
+      check.entries = state.providers
+        .filter((provider) => provider.enabled || provider.keyStatus === 'valid')
+        .map((provider) => {
+          const result = check.results.find((result) => result.providerId === provider.id);
+          return {
+            providerId: provider.id,
+            name: provider.name,
+            modelRef: result?.modelRef ?? null,
+            state: result ? ('complete' as const) : ('skipped' as const),
+            ...(!result
+              ? {
+                  reason: !provider.enabled
+                    ? 'Disabled or paused. Enable this provider before checking.'
+                    : provider.kind !== 'api'
+                      ? 'This connection uses its account or CLI verification flow.'
+                      : provider.cooldownUntil &&
+                          Date.parse(provider.cooldownUntil) > deps.clock.now().getTime()
+                        ? 'Provider is cooling down. Check again after its limit resets.'
+                        : !keyless(provider) && ['missing', 'invalid'].includes(provider.keyStatus)
+                          ? 'Connect usable credentials first.'
+                          : 'No eligible connected free model available in this preview fixture.',
+                }
+              : {}),
+          };
+        });
+      emit('providers.check', check);
+      return Promise.resolve({ id: check.id });
+    },
+    checkProgress: (id) =>
+      id === undefined || id === check.id
+        ? Promise.resolve(structuredClone(check))
+        : Promise.reject(new Error('Unknown check.')),
+    cancelChecks: (id) => {
+      if (id !== check.id) return Promise.reject(new Error('Unknown check.'));
+      check = { ...check, cancelled: true, running: false };
+      emit('providers.check', check);
+      return Promise.resolve(structuredClone(check));
+    },
+    resume,
+    async clearFailures(id) {
+      await before();
+      const provider = state.providers.find((item) => item.id === id);
+      if (!provider) throw new MockNotFoundError('Provider', id);
+      state.requestFailures.splice(
+        0,
+        state.requestFailures.length,
+        ...state.requestFailures.filter((row) => row.providerId !== id),
+      );
+      emit('provider.updated', provider);
+      persist();
+    },
+    async failures(id, options) {
+      await before();
+      if (id && !state.providers.some((item) => item.id === id))
+        throw new MockNotFoundError('Provider', id);
+      return structuredClone(
+        mockFailures(state, deps.clock.now(), id, FailureOptionsSchema.parse(options ?? {})),
+      );
+    },
+    async health() {
+      await before();
+      return state.providers.map((provider) =>
+        ProviderHealthSnapshotSchema.parse({
+          providerId: provider.id,
+          state:
+            provider.health === 'down' ? 'down' : provider.health === 'ok' ? 'healthy' : 'degraded',
+          breaker: provider.health === 'down' ? 'open' : 'closed',
+          openedAt: null,
+          nextProbeAt: null,
+          lastError: null,
+          keys: (keys.get(provider.id) ?? []).map((key) => ({
+            keyId: key.id,
+            cooldownUntil: key.cooldownUntil,
+            reason: key.lastError,
+          })),
+          lockedModels: [],
+          latencyP50Ms: null,
+          latencyP95Ms: null,
+          successRate1h: null,
+        }),
+      );
+    },
     async list() {
       await before();
-      return structuredClone(state.providers);
+      // Installed-CLI providers come from the live connection inventory (opt-in/verify react), so
+      // the static fixture rows for the CLI kinds are replaced rather than duplicated.
+      const base = state.providers.filter((provider) => !CLI_KIND_IDS.has(provider.id));
+      return structuredClone([...base, ...mockCliProviderRows(state)]);
     },
     async listKeys(id) {
       await before();
@@ -53,7 +292,7 @@ export function createProvidersDomain(_store: MockStore, deps: MockDeps): FerryC
           (entry) => entry.enabled && entry.status !== 'invalid' && entry.status !== 'disabled',
         );
       p.keyStatus = usableKey ? 'unchecked' : 'invalid';
-      p.enabled = true;
+      p.enabled = !p.pausedReason;
       emit('provider.updated', p);
       persist();
       return structuredClone(p);
@@ -64,6 +303,8 @@ export function createProvidersDomain(_store: MockStore, deps: MockDeps): FerryC
       const p = state.providers.find((p) => p.id === id);
       if (!p) throw new MockNotFoundError('Provider', id);
       const items = keys.get(id) ?? [];
+      if (['opencode', 'opencode-zen'].includes(id) && items.length)
+        throw new Error('Zen uses one account key. Replace it instead of stacking keys.');
       const item: ProviderKey = {
         id: String(Math.max(0, ...items.map((entry) => Number(entry.id) || 0)) + 1),
         providerId: id,
@@ -82,7 +323,7 @@ export function createProvidersDomain(_store: MockStore, deps: MockDeps): FerryC
         (entry) => entry.enabled && entry.status !== 'invalid' && entry.status !== 'disabled',
       );
       p.keyStatus = usableKey ? 'unchecked' : 'invalid';
-      p.enabled = true;
+      p.enabled = !p.pausedReason;
       emit('provider.updated', p);
       persist();
       return structuredClone(item);
@@ -212,6 +453,7 @@ export function createProvidersDomain(_store: MockStore, deps: MockDeps): FerryC
       };
     },
     async setEnabled(id, v) {
+      if (v) return resume(id);
       await before();
       const p = state.providers.find((p) => p.id === id);
       if (!p) throw new MockNotFoundError('Provider', id);

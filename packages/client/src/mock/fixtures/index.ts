@@ -7,7 +7,7 @@ import { createIntegrations } from './integrations.js';
 import { createTranscripts } from './transcripts.js';
 import { createSettings } from './settings.js';
 import { delegationRuns } from './delegation.js';
-import { handoffStats } from './usage.js';
+import { createSessionUsage, handoffStats } from './usage.js';
 import { sampleCheckpoint, sampleSkill, sampleTaskRecord } from '@ferry/shared/testing';
 import type { Checkpoint, TaskRecord } from '@ferry/shared';
 
@@ -53,14 +53,36 @@ export function createFixtures(now: Date) {
     settings,
     lanes,
     skills: [
-      { ...sampleSkill, id: 'skill_terse' as typeof sampleSkill.id, name: 'terse', enabled: false },
-      { ...sampleSkill, id: 'skill_delegate' as typeof sampleSkill.id, name: 'delegate' },
-      { ...sampleSkill, id: 'skill_handoff' as typeof sampleSkill.id, name: 'handoff' },
-      { ...sampleSkill, id: 'skill_review' as typeof sampleSkill.id, name: 'review' },
+      {
+        ...sampleSkill,
+        id: 'skill_terse' as typeof sampleSkill.id,
+        name: 'terse',
+        description: 'Keep replies focused on essential changes and next steps.',
+        enabled: false,
+      },
+      {
+        ...sampleSkill,
+        id: 'skill_delegate' as typeof sampleSkill.id,
+        name: 'delegate',
+        description: 'Hand a scoped implementation task to a coding agent.',
+      },
+      {
+        ...sampleSkill,
+        id: 'skill_handoff' as typeof sampleSkill.id,
+        name: 'handoff',
+        description: 'Prepare context and progress notes for the next agent.',
+      },
+      {
+        ...sampleSkill,
+        id: 'skill_review' as typeof sampleSkill.id,
+        name: 'review',
+        description: 'Inspect changes for bugs, regressions and missing tests.',
+      },
     ],
     mcps,
     optimizerStats,
     delegationRuns,
     handoffStats,
+    sessionUsage: createSessionUsage(sessions),
   };
 }

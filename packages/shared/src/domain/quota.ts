@@ -1,5 +1,25 @@
 import { z } from 'zod';
-import { ProviderIdSchema } from './ids.js';
+import { ModelRefSchema, ProviderIdSchema } from './ids.js';
+
+export const ProviderLimitWindowSchema = z.object({
+  metric: z.enum(['requests', 'tokens', 'usd', 'credits']),
+  period: z.enum(['day', 'month']),
+  limit: z.number().nonnegative().nullable(),
+  used: z.number().nonnegative(),
+  remaining: z.number().nonnegative().nullable(),
+  resetAt: z.iso.datetime().nullable(),
+  source: z.enum(['header', 'endpoint', 'published', 'learned']),
+  observedAt: z.iso.datetime().nullable(),
+  model: z.string().optional(),
+});
+export type ProviderLimitWindow = z.infer<typeof ProviderLimitWindowSchema>;
+export const ProviderLimitsSchema = z.object({
+  providerId: ProviderIdSchema,
+  providerName: z.string(),
+  state: z.enum(['known', 'no_published_limit', 'paid_no_limit']),
+  windows: z.array(ProviderLimitWindowSchema),
+});
+export type ProviderLimits = z.infer<typeof ProviderLimitsSchema>;
 
 export const ProviderErrorKindSchema = z.enum([
   'auth',
@@ -48,6 +68,8 @@ export type ProviderErrorKind = z.infer<typeof ProviderErrorKindSchema>;
 export const RawCallObservationSchema = z.object({
   providerId: ProviderIdSchema,
   modelRef: z.string().min(1),
+  requestedModel: z.string().optional(),
+  upstreamModel: z.string().optional(),
   startedAt: z.number().nonnegative(),
   latencyMs: z.number().nonnegative(),
   statusCode: z.number().int().nullable(),
@@ -69,6 +91,12 @@ export const UsageRecordSchema = z.object({
   taskId: z.string().nullable().optional(),
   stepId: z.string().nullable().optional(),
   stepKind: z.string().nullable().optional(),
+  /** The provider connection that actually served the step, when generation captured one. */
+  connectionId: z.string().nullable().optional(),
+  /** Opaque, non-secret account identity of the connection that served the step; never credentials. */
+  accountKey: z.string().nullable().optional(),
+  /** The model originally requested before native/Gateway routing resolved an actual producer. */
+  requestedModelRef: ModelRefSchema.nullable().optional(),
   inputTokens: z.number().nonnegative().optional(),
   outputTokens: z.number().nonnegative().optional(),
   cachedTokens: z.number().nonnegative().optional(),
@@ -87,6 +115,8 @@ export const QuotaObservationSchema = z.object({
   providerId: ProviderIdSchema,
   modelRef: z.string().nullable().optional(),
   windowId: z.string(),
+  /** Period of an observed window not present in the published catalog. */
+  period: z.enum(['minute', 'hour', 'day', 'month']).optional(),
   metric: z.enum(['requests', 'tokens', 'usd', 'credits']),
   value: z.number().nonnegative().optional(),
   limit: z.number().nonnegative().nullable().optional(),

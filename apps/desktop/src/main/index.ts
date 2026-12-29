@@ -7,12 +7,13 @@ import {
   shell,
   session,
   utilityProcess,
+  powerMonitor,
   type UtilityProcess,
 } from 'electron';
 import updater, { type NsisUpdater } from 'electron-updater';
 import { existsSync, readFileSync, watch, writeFileSync } from 'node:fs';
 import { access, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   CoreHandoffTokenSchema,
@@ -29,8 +30,18 @@ import {
   WINDOW_SYMBOL,
 } from './window-theme.js';
 import { buildCoreEnvironment } from './core-environment.js';
+import { attachPowerLifecycle } from './power-lifecycle.js';
 import { isTrustedRendererOrigin } from './renderer-origin.js';
+import { isAllowlistedExternal } from './external-links.js';
 import { UpdateController, type UpdateSnapshot } from './update-state.js';
+import { createUpdaterLogger } from './updater-log.js';
+import { stopInstalledGateway } from './update-gateway.js';
+import {
+  DesktopShell,
+  parseShellNotification,
+  parseShellPreferencePatch,
+  type ShellCommand,
+} from './desktop-shell.js';
 import { releaseChannelForVersion } from '../../scripts/release-config.mjs';
 
 const { autoUpdater } = updater;
@@ -67,6 +78,8 @@ let restartCount = 0;
 let coreRestartTimer: NodeJS.Timeout | undefined;
 let shuttingDown = false;
 let shutdownComplete = false;
+let relaunchAfterShutdown = false;
+let updateInstallStarted = false;
 interface PendingCoreConnector {
   sender: Electron.WebContents;
   connectId: number;
@@ -81,6 +94,19 @@ function traceCore(event: string, details: Record<string, unknown>): void {
   if (e2eTracing) console.log(`FERRY_HANDOFF ${JSON.stringify({ event, ...details })}`);
 }
 const updateController = new UpdateController(autoUpdater);
+autoUpdater.logger = createUpdaterLogger(join(app.getPath('userData'), 'logs', 'updater.log'));
+const desktopShell = new DesktopShell({
+  preferencesPath: join(app.getPath('userData'), 'shell.json'),
+  iconPath: app.isPackaged ? join(process.resourcesPath, 'app-icon.ico') : DEV_WINDOW_ICON,
+  enabled: process.platform === 'win32' && !e2eTracing,
+  getWindow: () => mainWindow,
+  openWindow: () => {
+    openMainWindow();
+  },
+  send: (command: ShellCommand) => {
+    mainWindow?.webContents.send('ferry:shell-command', command);
+  },
+});
 let pendingWorkspacePath: string | null = findWorkspaceArgument(process.argv);
 
 function findWorkspaceArgument(args: string[]): string | null {
@@ -108,7 +134,35 @@ function publishWindowBackground(backgrounded: boolean): void {
   for (const window of BrowserWindow.getAllWindows())
     window.webContents.send('ferry:window-background', backgrounded);
 }
-updateController.subscribe(publishUpdateState);
+updateController.subscribe((state) => {
+  publishUpdateState(state);
+  if (state.status === 'error' && updateInstallStarted) restoreAfterFailedUpdate();
+});
+
+function restoreAfterFailedUpdate(): void {
+  desktopShell.markQuitting(false);
+  updateInstallStarted = false;
+  shuttingDown = false;
+  shutdownComplete = false;
+  relaunchAfterShutdown = false;
+  if (!coreProcess) {
+    broadcastEngineRestarting();
+    launchCore();
+  }
+}
+
+async function installPreparedUpdate(): Promise<void> {
+  try {
+    await stopInstalledGateway(
+      process.env.FERRY_DATA_DIR ?? join(app.getPath('userData'), 'engine'),
+      dirname(process.execPath),
+    );
+    if (!updateController.install()) restoreAfterFailedUpdate();
+  } catch (error) {
+    updateController.fail(error instanceof Error ? error.message : String(error));
+    restoreAfterFailedUpdate();
+  }
+}
 
 const updatePreferencePath = (): string => join(app.getPath('userData'), 'updates.json');
 
@@ -148,37 +202,6 @@ function saveBounds(window: BrowserWindow): void {
   }, 250);
 }
 
-function isExternalHttp(url: string): boolean {
-  try {
-    const protocol = new URL(url).protocol;
-    return protocol === 'https:' || protocol === 'http:';
-  } catch {
-    return false;
-  }
-}
-
-const externalDomainAllowlist = new Set([
-  'docs.ferry.dev',
-  'github.com',
-  'docs.github.com',
-  'openai.com',
-  'platform.openai.com',
-  'anthropic.com',
-  'console.anthropic.com',
-  'ai.google.dev',
-  'console.groq.com',
-  'openrouter.ai',
-  'docs.mistral.ai',
-  'huggingface.co',
-  'docs.deepseek.com',
-]);
-function isAllowlistedExternal(url: string): boolean {
-  if (!isExternalHttp(url)) return false;
-  const hostname = new URL(url).hostname.toLowerCase();
-  return [...externalDomainAllowlist].some(
-    (domain) => hostname === domain || hostname.endsWith(`.${domain}`),
-  );
-}
 function isTrustedRendererUrl(url: string): boolean {
   try {
     const devUrl = process.env.ELECTRON_RENDERER_URL;
@@ -200,21 +223,7 @@ function isTrustedSender(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEv
   );
 }
 async function openExternalSafely(url: string): Promise<void> {
-  if (!isExternalHttp(url)) return;
-  if (!isAllowlistedExternal(url)) {
-    const options: Electron.MessageBoxOptions = {
-      type: 'question',
-      buttons: ['Open link', 'Cancel'],
-      defaultId: 1,
-      cancelId: 1,
-      message: 'Open this link in your browser?',
-      detail: new URL(url).hostname,
-    };
-    const choice = mainWindow
-      ? await dialog.showMessageBox(mainWindow, options)
-      : await dialog.showMessageBox(options);
-    if (choice.response !== 0) return;
-  }
+  if (!isAllowlistedExternal(url)) return;
   await shell.openExternal(url);
 }
 
@@ -375,7 +384,7 @@ async function createWindow(): Promise<void> {
     minHeight: 680,
     frame: false,
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: WINDOW_BACKGROUND, symbolColor: WINDOW_SYMBOL, height: 36 },
+    titleBarOverlay: { color: WINDOW_BACKGROUND, symbolColor: WINDOW_SYMBOL, height: 44 },
     backgroundColor: WINDOW_BACKGROUND,
     icon: app.isPackaged ? join(process.resourcesPath, 'app-icon.ico') : DEV_WINDOW_ICON,
     show: false,
@@ -389,6 +398,7 @@ async function createWindow(): Promise<void> {
     },
   });
 
+  desktopShell.attachWindow(mainWindow);
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show();
   });
@@ -446,7 +456,11 @@ function openMainWindow(): void {
 ipcMain.handle('ferry:open-folder', async (event, ...args: unknown[]) => {
   if (!isTrustedSender(event)) throw new Error('Untrusted IPC sender');
   EmptyIpcArgsSchema.parse(args);
-  if (!app.isPackaged && process.env.FERRY_E2E_USER_DATA_DIR && process.env.FERRY_E2E_OPEN_FOLDER)
+  if (
+    (!app.isPackaged || process.env.FERRY_E2E_PACKAGED === '1') &&
+    process.env.FERRY_E2E_USER_DATA_DIR &&
+    process.env.FERRY_E2E_OPEN_FOLDER
+  )
     return OpenFolderResultSchema.parse(process.env.FERRY_E2E_OPEN_FOLDER);
   if (!mainWindow) return null;
   const result = await dialog.showOpenDialog(mainWindow, {
@@ -465,6 +479,17 @@ ipcMain.handle('ferry:app-info', (event, ...args: unknown[]) => {
   if (!isTrustedSender(event)) throw new Error('Untrusted IPC sender');
   EmptyIpcArgsSchema.parse(args);
   return { version: app.getVersion(), dataDir: app.getPath('userData') };
+});
+
+ipcMain.handle('ferry:relaunch', (event, ...args: unknown[]) => {
+  if (!isTrustedSender(event)) throw new Error('Untrusted IPC sender');
+  EmptyIpcArgsSchema.parse(args);
+  relaunchAfterShutdown = true;
+  if (!coreProcess || shutdownComplete) {
+    relaunchAfterShutdown = false;
+    app.relaunch();
+  }
+  app.quit();
 });
 
 ipcMain.handle('ferry:reveal-data-folder', (event, rawPath: unknown) => {
@@ -588,7 +613,7 @@ ipcMain.on('ferry:theme', (event, rawTheme: unknown) => {
   mainWindow.setTitleBarOverlay({
     color: theme === 'light' ? WINDOW_LIGHT_BACKGROUND : WINDOW_BACKGROUND,
     symbolColor: theme === 'light' ? WINDOW_LIGHT_SYMBOL : WINDOW_SYMBOL,
-    height: 36,
+    height: 44,
   });
 });
 
@@ -596,8 +621,8 @@ app.on('second-instance', (_event, argv) => {
   const workspacePath = findWorkspaceArgument(argv);
   if (workspacePath) pendingWorkspacePath = workspacePath;
   if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
+    // Also brings Ferry back when it is hidden in the tray.
+    desktopShell.show();
     publishWorkspacePath(pendingWorkspacePath);
   }
 });
@@ -623,7 +648,21 @@ ipcMain.handle('ferry:update-auto-download', (event, enabled: unknown) => {
 ipcMain.handle('ferry:update-install', (event, ...args: unknown[]) => {
   if (!isTrustedSender(event)) throw new Error('Untrusted IPC sender');
   EmptyIpcArgsSchema.parse(args);
-  updateController.install();
+  if (updateController.getSnapshot().status === 'downloaded') app.quit();
+  else updateController.fail('The update is no longer ready to install. Download it again.');
+});
+ipcMain.handle('ferry:shell-preferences', (event, ...args: unknown[]) => {
+  if (!isTrustedSender(event)) throw new Error('Untrusted IPC sender');
+  EmptyIpcArgsSchema.parse(args);
+  return desktopShell.getPreferences();
+});
+ipcMain.handle('ferry:shell-preferences-set', (event, patch: unknown) => {
+  if (!isTrustedSender(event)) throw new Error('Untrusted IPC sender');
+  return desktopShell.setPreferences(parseShellPreferencePatch(patch));
+});
+ipcMain.handle('ferry:notify', (event, input: unknown) => {
+  if (!isTrustedSender(event)) throw new Error('Untrusted IPC sender');
+  return desktopShell.notify(parseShellNotification(input));
 });
 ipcMain.handle('ferry:update-download', async (event, ...args: unknown[]) => {
   if (!isTrustedSender(event)) throw new Error('Untrusted IPC sender');
@@ -672,9 +711,21 @@ app
       }
     }
     if (gotLock) {
+      const detachPower = attachPowerLifecycle(powerMonitor, {
+        suspend: () => coreProcess?.postMessage({ type: 'ferry:ui-active', active: false }),
+        resume: () => {
+          if (shuttingDown) return;
+          if (coreProcess && !utilityProcessIsAlive(coreProcess)) handleCoreExit(coreProcess, null);
+          coreProcess?.postMessage({ type: 'ferry:ui-active', active: !windowBackgrounded });
+        },
+      });
+      app.once('will-quit', detachPower);
       launchCore();
       if (process.env.FERRY_E2E_USER_DATA_DIR) console.log('FERRY_MAIN_READY');
-      if (!process.env.FERRY_E2E_CORE_ONLY) openMainWindow();
+      if (!process.env.FERRY_E2E_CORE_ONLY) {
+        openMainWindow();
+        desktopShell.createTray();
+      }
     }
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) openMainWindow();
@@ -689,7 +740,21 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
+app.on('will-quit', () => {
+  desktopShell.dispose();
+});
+
 app.on('before-quit', (event) => {
+  // Quit, update install and relaunch all go through here: the window must really close now.
+  desktopShell.markQuitting();
+  if (updateController.getSnapshot().status === 'downloaded' && !updateInstallStarted) {
+    event.preventDefault();
+    updateInstallStarted = true;
+    if (shutdownComplete || !coreProcess) {
+      void installPreparedUpdate();
+      return;
+    }
+  }
   if (shutdownComplete || !coreProcess) {
     shuttingDown = true;
     return;
@@ -707,7 +772,12 @@ app.on('before-quit', (event) => {
     clearTimeout(fallback);
     coreProcess = null;
     shutdownComplete = true;
-    app.quit();
+    if (updateInstallStarted) void installPreparedUpdate();
+    else if (relaunchAfterShutdown) {
+      relaunchAfterShutdown = false;
+      app.relaunch();
+      app.quit();
+    } else app.quit();
   });
   child.postMessage({ type: 'ferry:shutdown' });
 });

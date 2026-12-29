@@ -32,7 +32,16 @@ afterEach(() => {
 });
 
 describe('SettingsCanvas', () => {
-  it('keeps Settings as the page heading and renders each section as a second-level heading', async () => {
+  it('opens the shared installed CLI manager from Delegation', async () => {
+    useUI.setState({ settingsSection: 'Delegation' });
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage CLI connections' }));
+    expect(await screen.findByRole('region', { name: 'Installed CLIs' })).toBeTruthy();
+    expect(await screen.findByRole('switch', { name: 'Use Codex CLI in Ferry' })).toBeTruthy();
+    expect(useUI.getState().settingsSection).toBe('Providers & keys');
+  });
+
+  it('renders a searchable section list and each section as a second-level heading', async () => {
     const sections = [
       ['General', 'General'],
       ['Profiles', 'Profiles'],
@@ -42,7 +51,9 @@ describe('SettingsCanvas', () => {
       ['Delegation', 'Delegation'],
       ['Permissions', 'Permissions'],
       ['Gateway', 'Gateway'],
+      ['Integrations', 'Integrations'],
       ['Data & privacy', 'Data & privacy'],
+      ['Storage & Cloud', 'Storage & Cloud'],
       ['Shortcuts', 'Shortcuts'],
       ['About', 'About'],
     ] as const;
@@ -51,12 +62,13 @@ describe('SettingsCanvas', () => {
       cleanup();
       useUI.setState({ settingsSection: section });
       mount();
-      expect(await screen.findByRole('heading', { name: 'Settings', level: 1 })).toBeTruthy();
+      // The Settings dialog supplies the "Settings" title; the canvas owns section headings.
+      expect(await screen.findByRole('textbox', { name: 'Search settings' })).toBeTruthy();
       expect(await screen.findByRole('heading', { name: title, level: 2 })).toBeTruthy();
     }
   });
 
-  it('resets the persisted layout from Settings → General', () => {
+  it('resets the persisted layout from Settings → General', async () => {
     useUI.setState({
       settingsSection: 'General',
       leftCollapsed: true,
@@ -66,7 +78,7 @@ describe('SettingsCanvas', () => {
       bottomHeight: 400,
     });
     mount();
-    fireEvent.click(screen.getByRole('button', { name: 'Reset layout' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Reset layout' }));
     fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
     expect(useUI.getState()).toMatchObject({
       ...DEFAULT_LAYOUT,
@@ -78,12 +90,29 @@ describe('SettingsCanvas', () => {
     const user = userEvent.setup();
     useUI.setState({ settingsSection: 'Routing' });
     mount(client);
+    await user.click(await screen.findByText('Advanced', { selector: 'summary' }));
     const toggle = await screen.findByRole('switch', { name: 'Sticky sessions' });
     expect(toggle.getAttribute('data-state')).toBe('checked');
+    const pacing = screen.getByRole('switch', { name: 'Wait for short rate limits' });
+    expect(pacing.getAttribute('data-state')).toBe('checked');
+    await user.click(pacing);
+    const maximumWait = screen.getByRole('slider', {
+      name: 'Maximum wait for short rate limits in seconds',
+    });
+    expect(maximumWait.getAttribute('aria-valuenow')).toBe('30');
+    fireEvent.keyDown(maximumWait, { key: 'ArrowRight' });
+    const firstResponse = screen.getByRole('slider', { name: 'First response timeout in seconds' });
+    expect(firstResponse.getAttribute('aria-valuenow')).toBe('25');
+    fireEvent.keyDown(firstResponse, { key: 'ArrowRight' });
     await user.click(toggle);
     await user.click(await screen.findByRole('button', { name: 'Save changes' }));
     await waitFor(async () => {
       expect((await client.settings.get()).routing.stickySessions).toBe(false);
+      expect((await client.settings.get()).routing).toMatchObject({
+        paceShortLimits: false,
+        paceMaxWaitSeconds: 31,
+        firstTokenTimeoutSeconds: 26,
+      });
     });
     expect(screen.getByRole('status').textContent).toBe('Saved');
     expect(
@@ -91,7 +120,6 @@ describe('SettingsCanvas', () => {
         "Reserve capacity before sending so parallel tasks don't overshoot a provider's limits.",
       ),
     ).toBeTruthy();
-    fireEvent.click(screen.getByText('Tune'));
     expect(screen.getByRole('slider', { name: 'Quota ramp start' })).toBeTruthy();
   });
 
@@ -101,10 +129,14 @@ describe('SettingsCanvas', () => {
     useUI.setState({ settingsSection: 'Routing' });
     mount(client);
     const user = userEvent.setup();
+    await user.click(await screen.findByText('Advanced', { selector: 'summary' }));
     await user.click(await screen.findByRole('switch', { name: 'Sticky sessions' }));
     await user.click(screen.getByRole('button', { name: /^Save changes$/ }));
     expect((await screen.findByRole('alert')).textContent).toContain(
       'Could not save: Storage is unavailable',
+    );
+    expect(screen.getByRole('switch', { name: 'Sticky sessions' }).getAttribute('data-state')).toBe(
+      'checked',
     );
   });
 
@@ -113,16 +145,18 @@ describe('SettingsCanvas', () => {
     useUI.setState({ settingsSection: 'Profiles' });
     const user = userEvent.setup();
     mount(client);
-    await user.click(await screen.findByRole('button', { name: /Auto-Free/ }));
-    const toggle = await screen.findByRole('switch', { name: 'Planner/editor split' });
-    expect(toggle.getAttribute('data-state')).toBe('checked');
+    await user.click(await screen.findByRole('combobox', { name: 'Profile to edit' }));
+    await user.click(await screen.findByRole('option', { name: /Auto-Free/ }));
+    await user.click(screen.getByText('Advanced', { selector: 'summary' }));
+    const toggle = await screen.findByRole('switch', { name: 'Split planning and editing' });
+    expect(toggle.getAttribute('data-state')).toBe('unchecked');
     await user.click(toggle);
-    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await user.click(screen.getByRole('button', { name: 'Save profile' }));
     await waitFor(async () => {
       expect(
         (await client.profiles.list()).find((profile) => profile.name === 'Auto-Free')?.roles
           .enabled,
-      ).toBe(false);
+      ).toBe(true);
     });
   });
 
@@ -174,17 +208,27 @@ describe('SettingsCanvas', () => {
     expect(() => mount()).not.toThrow();
   });
 
-  // BUG (P3): the profile editor repeats the "Paid models" setting row twice with identical
-  // label, helper and control, so the same option is shown (and toggled) in two places.
   it('shows the paid-models setting exactly once in the profile editor', async () => {
     useUI.setState({ settingsSection: 'Profiles' });
     mount();
-    fireEvent.click(await screen.findByRole('button', { name: /Best Available/ }));
-    await screen.findByText('Edit routing and spending limits.');
-    expect(screen.getAllByText('Paid models')).toHaveLength(1);
+    await screen.findByRole('combobox', { name: 'Profile to edit' });
+    expect(screen.getAllByText('Allow paid models')).toHaveLength(1);
   });
 
-  it('shows the connected core details and disables domains with no registered handlers', async () => {
+  it('hides the internal No profile entry and locks built-in fields', async () => {
+    useUI.setState({ settingsSection: 'Profiles' });
+    const user = userEvent.setup();
+    mount();
+    await user.click(await screen.findByRole('combobox', { name: 'Profile to edit' }));
+    expect(screen.queryByRole('option', { name: /No profile/ })).toBeNull();
+    await user.keyboard('{Escape}');
+    expect(await screen.findByRole('note')).toBeTruthy();
+    expect(screen.getByRole('switch', { name: 'Allow paid models' }).matches(':disabled')).toBe(
+      true,
+    );
+  });
+
+  it('shows the connected core details and no mock domain routing in the desktop app', async () => {
     useUI.setState({ settingsSection: 'About' });
     window.ferryHost = {
       versions: { app: '0.9.0', electron: '40.0.0' },
@@ -216,13 +260,14 @@ describe('SettingsCanvas', () => {
       },
     } as never;
     mount();
-    fireEvent.click(screen.getByText('Developer diagnostics'));
+    fireEvent.click(await screen.findByText('Developer diagnostics'));
     expect((await screen.findByText('connected')).textContent).toBe('connected');
     expect(screen.getByText('connected · PID 4321 · ferry/1').textContent).toContain('4321');
     expect(
       (await screen.findByText('better-sqlite3: failed: MODULE_NOT_FOUND')).textContent,
     ).toContain('MODULE_NOT_FOUND');
-    const providerRoute = screen.getByRole('combobox', { name: 'providers route' });
-    expect(providerRoute instanceof HTMLSelectElement && providerRoute.disabled).toBe(true);
+    // The desktop app always uses the engine, so the web-preview mock routing is not offered.
+    expect(screen.queryByText('Domain routing')).toBeNull();
+    expect(screen.queryByRole('radiogroup', { name: 'providers route' })).toBeNull();
   });
 });

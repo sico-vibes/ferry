@@ -1,22 +1,32 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, expect } from '@playwright/test';
 import { FakeOpenAIServer } from '../../../packages/testkit/src/fake-servers.ts';
 import { FixtureRepo } from '../../../packages/testkit/src/fixture-repo.ts';
+import { cleanupTestKeyring } from './real-keyring-guard.mjs';
+
+const testKeyringService = `Ferry-E2E-${String(process.pid)}`;
 
 const appDirectory = dirname(dirname(fileURLToPath(import.meta.url)));
-const temporaryDirectory = await mkdtemp(join(tmpdir(), 'ferry-real-domains-e2e-'));
+const temporaryDirectory = realpathSync.native(
+  await mkdtemp(join(tmpdir(), 'ferry-real-domains-e2e-')),
+);
 const agentFixture = await FixtureRepo.create('typescript');
-const fixtureRepo = agentFixture.path;
+// Canonical long path: CI temp folders can surface as 8.3 short names (RUNNER~1), while the engine
+// stores canonical paths, so every comparison and path hash must use the long form.
+const fixtureRepo = realpathSync.native(agentFixture.path);
 const fixtureRepoName = fixtureRepo.split(/[\\/]/).pop();
 const dataDirectory = join(temporaryDirectory, 'ferry-home');
+/** Canonical, case-insensitive form of an existing path (expands 8.3 short names). */
+const samePath = (path) => (path ? realpathSync.native(path).toLowerCase() : path);
 const userDataDirectory = join(temporaryDirectory, 'electron-user-data');
 const sourcePath = join(fixtureRepo, 'index.js');
 const originalSource = 'export const answer = 42;\n';
@@ -34,7 +44,21 @@ let fakeProvider;
 let activePage;
 let failureStep = 'startup';
 const phase = process.env.FERRY_E2E_ONLY?.trim() || 'core-flows';
-const phases = ['core-flows', 'crash-resume', 'paid-guardrails'];
+const phases = ['core-flows', 'crash-resume', 'paid-guardrails', 'golden-path'];
+const goldenPathComplete = new Error('Golden path completed');
+
+async function assertPackagedSignIns(page) {
+  const signIns = await page.evaluate(() => window.ferryRpcClient.oauth.list());
+  for (const id of ['anthropic', 'openai-codex', 'github-copilot']) {
+    const provider = signIns.find((item) => item.id === id);
+    expect(provider, `Packaged OAuth provider ${id}`).toBeTruthy();
+    expect(provider.group).not.toBe('unavailable');
+    expect(provider.models.length).toBeGreaterThan(0);
+  }
+  console.log(
+    'PASS packaged OAuth list loads Anthropic, OpenAI Codex and GitHub Copilot through engine RPC',
+  );
+}
 
 async function captureFailureArtifacts(error) {
   if (!activePage || activePage.isClosed()) return;
@@ -134,7 +158,7 @@ function toolTurn(name, input, content = '') {
   };
 }
 
-function textTurn(text) {
+function textTurn(text, includeReasoningUsage = false) {
   return {
     chunks: [
       {
@@ -144,6 +168,23 @@ function textTurn(text) {
         model: 'fixture',
         choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
       },
+      ...(includeReasoningUsage
+        ? [
+            {
+              id: 'chatcmpl_e2e',
+              object: 'chat.completion.chunk',
+              created: 1,
+              model: 'fixture',
+              choices: [
+                {
+                  index: 0,
+                  delta: { reasoning: 'The user wants a short answer with a code sample. ' },
+                  finish_reason: null,
+                },
+              ],
+            },
+          ]
+        : []),
       {
         id: 'chatcmpl_e2e',
         object: 'chat.completion.chunk',
@@ -157,9 +198,48 @@ function textTurn(text) {
         created: 1,
         model: 'fixture',
         choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+        ...(includeReasoningUsage
+          ? {
+              usage: {
+                prompt_tokens: 1108,
+                completion_tokens: 93,
+                completion_tokens_details: { reasoning_tokens: 58 },
+              },
+            }
+          : {}),
       },
     ],
   };
+}
+
+function assertGoldenTranscript(detail, expectedReplies) {
+  assert.equal(detail.session.status, 'idle');
+  assert.equal(detail.session.inFlight, false);
+  const assistants = detail.messages.filter((message) => message.role === 'assistant');
+  assert.equal(assistants.length, expectedReplies.length);
+  assert.deepEqual(
+    assistants.map((message) =>
+      message.parts
+        .filter((part) => part.type === 'text')
+        .map((part) => part.text)
+        .join(''),
+    ),
+    expectedReplies,
+  );
+  assert.ok(
+    !detail.messages.some((message) => message.parts.some((part) => part.type === 'error')),
+  );
+  const usage = detail.session.agentEvents.filter((event) => event.type === 'usage');
+  assert.equal(usage.length, expectedReplies.length);
+  for (const event of usage) {
+    assert.equal(event.inputTokens, 1108);
+    assert.equal(event.outputTokens, 93);
+    assert.equal(event.reasoningTokens, 58);
+  }
+  assert.equal(
+    detail.session.agentEvents.filter((event) => event.type === 'thinking').length,
+    expectedReplies.length,
+  );
 }
 
 function git(args, cwd, extraEnv = {}) {
@@ -207,8 +287,11 @@ async function startEmbeddedCore() {
   await new Promise((resolve, reject) =>
     debuggingServer.close((error) => (error ? reject(error) : resolve())),
   );
+  const packagedExecutable = process.env.FERRY_E2E_EXECUTABLE
+    ? resolve(process.cwd(), process.env.FERRY_E2E_EXECUTABLE)
+    : undefined;
   application = spawn(
-    electronBinary,
+    packagedExecutable || electronBinary,
     [
       `--remote-debugging-port=${String(debuggingPort)}`,
       '--no-proxy-server',
@@ -216,7 +299,7 @@ async function startEmbeddedCore() {
       '--disable-gpu',
       '--in-process-gpu',
       '--use-gl=swiftshader',
-      appDirectory,
+      ...(packagedExecutable ? [] : [appDirectory]),
     ],
     {
       cwd: appDirectory,
@@ -224,9 +307,12 @@ async function startEmbeddedCore() {
         ...process.env,
         NODE_ENV: 'test',
         FERRY_TEST_KEYRING_NAMESPACE: `ferry-real-e2e-${process.pid}`,
+        // Packaged builds keep keys in Credential Manager; never under the user's real service.
+        FERRY_KEYRING_SERVICE: testKeyringService,
         FERRY_E2E_USER_DATA_DIR: userDataDirectory,
         FERRY_E2E_OPEN_FOLDER: fixtureRepo,
         FERRY_HOME: dataDirectory,
+        ...(packagedExecutable ? { FERRY_E2E_PACKAGED: '1', FERRY_DATA_DIR: dataDirectory } : {}),
         FERRY_REAL_DOMAINS:
           'settings,workspaces,checkpoints,providers,oauth,models,quota,sessions,approvals,profiles,skills,mcp,optimizer,delegation',
         FERRY_PROVIDER_BASE_URL_OPENROUTER: `${fakeProvider.baseUrl}/openrouter/v1`,
@@ -290,7 +376,8 @@ async function startEmbeddedCore() {
         'delegation',
       ].every((domain) => details.realDomains.includes(domain)),
     );
-    assert.equal(details.dataDir, dataDirectory);
+    // Compare canonical paths: CI temp folders can be reported in 8.3 short form (RUNNER~1).
+    assert.equal(samePath(details.dataDir), samePath(dataDirectory));
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
       if (application.exitCode !== null)
@@ -312,28 +399,119 @@ async function startEmbeddedCore() {
       const text = message.text();
       if (/FERRY_(PRELOAD|RENDERER|RPC)/.test(text)) console.log(`[E2E_RENDERER] ${text}`);
     });
-    const skipSetup = page.getByRole('button', { name: 'Skip setup' });
+    const skipSetup = page.getByRole('heading', {
+      name: 'What will you use Ferry for?',
+      exact: true,
+    });
     const primaryNavigation = page.getByRole('navigation', { name: 'Primary' });
     await expect(skipSetup.or(primaryNavigation).first()).toBeVisible({
       timeout: 20_000,
     });
     await page.waitForFunction(
       () =>
-        Boolean(window.ferryRpcClient) &&
-        Boolean(window.ferryHybrid) &&
-        (window.ferryEngineHello?.realDomains.length ?? 0) > 0,
+        Boolean(window.ferryRpcClient) && (window.ferryEngineHello?.realDomains.length ?? 0) > 0,
       undefined,
       { timeout: 15_000 },
     );
     const helloDomains = await page.evaluate(() => window.ferryEngineHello?.realDomains ?? []);
     assert.ok(helloDomains.length > 0, 'File renderer hello must include real domains');
     console.log(`File renderer real client connected with ${String(helloDomains.length)} domains`);
+    const setupRequired = await page.evaluate(
+      async () => !(await window.ferryRpcClient.settings.get()).onboardingComplete,
+    );
+    if (setupRequired) {
+      await skipSetup.waitFor({ state: 'visible' });
+      await page.evaluate(() =>
+        window.ferryRpcClient.gateway.setSettings({ enabled: false, port: 0, allowLan: false }),
+      );
+      await page.evaluate(async () => {
+        for (const provider of await window.ferryRpcClient.providers.list())
+          if (provider.id !== 'openrouter' && provider.enabled)
+            await window.ferryRpcClient.providers.setEnabled(provider.id, false);
+        await window.ferryRpcClient.providers.setKey('openrouter', 'fixture-key');
+        await window.ferryRpcClient.models.list('openrouter');
+      });
+      fakeProvider.setResponses([textTurn('onboarding-certified')]);
+      for (let step = 0; step < 5; step++) {
+        await page
+          .getByRole('button', {
+            name: step === 4 ? 'Create key and continue' : 'Continue',
+            exact: true,
+          })
+          .click();
+        await page
+          .getByRole('heading', {
+            name: [
+              'Connect a provider',
+              'Use Auto',
+              'Check readiness',
+              'Create a named key',
+              'Connect and verify',
+            ][step],
+            exact: true,
+          })
+          .waitFor();
+      }
+      await page.getByRole('button', { name: 'Send verification request' }).click();
+      await page.getByText('Your first request is verified. You can finish setup.').waitFor();
+      await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
+      await primaryNavigation.waitFor();
+      console.log('PASS packaged six-step onboarding verifies a fixture Gateway request');
+    }
+    if (phase === 'golden-path') {
+      failureStep = 'golden-recent';
+      await page.evaluate(async () => {
+        await window.ferryRpcClient.providers.setKey('openrouter', 'fixture-key');
+        await window.ferryRpcClient.models.list('openrouter');
+      });
+      fakeProvider.setResponses([textTurn('golden-recent-reply', true)]);
+      const recent = await callRendererRpc(page, 'sessions.start', [
+        {
+          text: 'Reply with golden-recent-reply',
+          modelRef: 'openrouter/cohere/north-mini-code:free',
+        },
+      ]);
+      assert.equal(recent.workspaceId, null);
+      await expect
+        .poll(
+          () =>
+            page.evaluate(async (id) => {
+              const detail = await window.ferryRpcClient.sessions.get(id);
+              return (
+                detail.session.status === 'idle' &&
+                detail.messages.some(
+                  (message) =>
+                    message.role === 'assistant' &&
+                    message.parts.some(
+                      (part) => part.type === 'text' && part.text.includes('golden-recent-reply'),
+                    ),
+                )
+              );
+            }, recent.id),
+          { timeout: 10000 },
+        )
+        .toBe(true);
+      assertGoldenTranscript(
+        await page.evaluate((id) => window.ferryRpcClient.sessions.get(id), recent.id),
+        ['golden-recent-reply'],
+      );
+      const recentContent = fakeProvider.requests.at(-1).body.messages[0].content;
+      const recentPrompt =
+        typeof recentContent === 'string'
+          ? recentContent
+          : recentContent.map((part) => part.text ?? '').join('\n');
+      assert.ok(recentPrompt.includes('private scratch folder'));
+      assert.ok(!/Git branch:|Git status:/.test(recentPrompt));
+      console.log(
+        'PASS packaged Recent: reply through engine RPC with a private scratch prompt and no git block',
+      );
+      failureStep = 'startup';
+      await assertPackagedSignIns(page);
+    }
     await expect(skipSetup.or(primaryNavigation).first()).toBeVisible({
       timeout: 20_000,
     });
-    if (await skipSetup.isVisible().catch(() => false)) await skipSetup.click();
     await primaryNavigation.waitFor({ state: 'visible' });
-    await page.getByRole('button', { name: 'Library', exact: true }).click();
     await page.waitForFunction(() => Boolean(window.ferryRpcClient), undefined, {
       timeout: 30_000,
     });
@@ -367,9 +545,6 @@ function hardKillCore(pid) {
 }
 
 async function openRenderer(page) {
-  await page.evaluate((path) => {
-    window.prompt = () => path;
-  }, fixtureRepo);
   await page.waitForFunction(() => Boolean(window.ferryRpcClient), undefined, { timeout: 30_000 });
   const hello = await page.evaluate(() => window.ferryRpcClient.hello);
   assert.ok(
@@ -496,8 +671,12 @@ async function selectWorkspaceViaComposer(page, workspaceName) {
     state: 'visible',
     timeout: 15_000,
   });
-  await page.getByRole('button', { name: workspaceName, exact: true }).click();
-  await page.getByRole('menuitem', { name: workspaceName, exact: true }).click();
+  // The chip starts at "No project"; the menu lists projects with their path under the name.
+  await page.getByRole('button', { name: /^Project: / }).click();
+  await page.getByRole('menuitem', { name: new RegExp(`^${workspaceName}`) }).click();
+  await expect(
+    page.getByRole('button', { name: `Project: ${workspaceName}`, exact: true }),
+  ).toBeVisible();
 }
 
 async function createSessionViaUi(
@@ -506,40 +685,35 @@ async function createSessionViaUi(
   profileName,
   modelRef,
   workspaceName = fixtureRepoName,
+  { keepUntrusted = false } = {},
 ) {
   const workspaces = await callRendererRpc(page, 'workspaces.list', []);
   const workspace = workspaces.find((item) => item.name === workspaceName);
   if (!workspace) throw new Error(`Workspace not found: ${workspaceName}`);
   const previousSessions = await callRendererRpc(page, 'sessions.list', []);
   const previousSessionIds = previousSessions.map((session) => session.id);
-  await selectWorkspaceViaComposer(page, workspaceName);
+  // "New chat" opens the composer (no project) and must not create a session until the first
+  // message is sent; the project is then picked in the composer.
   await page.getByRole('button', { name: 'New chat', exact: true }).click();
-  let routeSnapshot;
-  await expect
-    .poll(
-      async () => {
-        routeSnapshot = await page.evaluate(async (knownSessionIds) => {
-          const routeSessionId = window.location.hash.split('/').filter(Boolean).at(-1);
-          const sessions = await window.ferryRpcClient.sessions.list();
-          const newSessionIds = sessions
-            .filter((session) => !knownSessionIds.includes(session.id))
-            .map((session) => session.id);
-          return {
-            routeSessionId,
-            newSessionIds,
-            isNewSessionOnRoute:
-              Boolean(routeSessionId) &&
-              !knownSessionIds.includes(routeSessionId) &&
-              newSessionIds.includes(routeSessionId),
-          };
-        }, previousSessionIds);
-        return routeSnapshot;
-      },
-      { timeout: 15_000 },
-    )
-    .toMatchObject({ isNewSessionOnRoute: true });
-  const sessionId = routeSnapshot.routeSessionId;
-  if (!sessionId) throw new Error(`New chat did not create a session for ${title}`);
+  await page.waitForURL((url) => url.hash === '#/' || url.hash === '', { timeout: 15_000 });
+  await expect(page.getByRole('textbox', { name: 'Message Ferry' })).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Project: No project', exact: true }),
+  ).toBeVisible();
+  await selectWorkspaceViaComposer(page, workspaceName);
+  const afterNewChat = await callRendererRpc(page, 'sessions.list', []);
+  assert.deepEqual(
+    afterNewChat.map((session) => session.id).filter((id) => !previousSessionIds.includes(id)),
+    [],
+    'New chat must not create an empty session',
+  );
+  // Tests configure profile and model before sending, so create the session through the engine
+  // here; the first-send path that creates a session from the composer is covered by the golden path.
+  // New folders start untrusted. Only the golden path exercises the trust prompt; other phases trust
+  // the fixture up front so they test what they are about.
+  if (!keepUntrusted) await callRendererRpc(page, 'workspaces.trust', [workspace.id]);
+  const created = await callRendererRpc(page, 'sessions.create', [{ workspaceId: workspace.id }]);
+  const sessionId = created.id;
   const detail = await callRendererRpc(page, 'sessions.get', [sessionId]);
   const sessionIdFromDetail = detail.session.id;
   if (detail.session.workspaceId !== workspace.id) {
@@ -605,14 +779,15 @@ try {
     await expect(page.getByText('Demo data', { exact: true })).toHaveCount(0);
 
     const selectedFolder = await page.evaluate(() => window.ferryHost?.openFolder());
-    assert.equal(selectedFolder?.toLowerCase(), fixtureRepo.toLowerCase());
+    assert.equal(samePath(selectedFolder), samePath(fixtureRepo));
     const openedWorkspace = await page.evaluate(
       (folder) => window.ferryRpcClient.workspaces.open(folder),
       selectedFolder,
     );
-    assert.equal(openedWorkspace.path.toLowerCase(), fixtureRepo.toLowerCase());
+    assert.equal(samePath(openedWorkspace.path), samePath(fixtureRepo));
 
-    await page.getByRole('button', { name: 'Open folder', exact: true }).first().click();
+    // Sidebar "New project" opens the folder dialog and adds the project to Projects.
+    await page.getByRole('button', { name: 'New project', exact: true }).click();
     await expect
       .poll(() =>
         page.evaluate(
@@ -624,14 +799,126 @@ try {
         ),
       )
       .toBe(true);
-    const fixtureWorkspace = page.getByRole('button', {
-      name: `Open project ${fixtureRepoName}`,
-      exact: true,
-    });
-    await fixtureWorkspace.click();
-    await expect(page.getByText('fixture/restore', { exact: true })).toBeVisible();
-    console.log('e2e real domains: folder dialog, selected Library workspace, and git branch OK');
+    const projectsList = page.getByRole('region', { name: 'Projects' });
+    await expect(
+      projectsList.getByRole('button', { name: new RegExp(`^${fixtureRepoName}`) }).first(),
+    ).toBeVisible();
+    const fixtureProject = (await callRendererRpc(page, 'workspaces.list', [])).find(
+      (workspace) => samePath(workspace.path) === samePath(fixtureRepo),
+    );
+    assert.equal(fixtureProject?.gitBranch, 'fixture/restore');
+    console.log('e2e real domains: folder dialog, project in the sidebar, and git branch OK');
 
+    if (phase === 'golden-path') {
+      failureStep = 'golden-chat';
+      await page.evaluate(async () => {
+        await window.ferryRpcClient.providers.setKey('openrouter', 'fixture-key');
+        await window.ferryRpcClient.models.list('openrouter');
+      });
+      await expect
+        .poll(
+          () =>
+            page.evaluate(async () =>
+              (await window.ferryRpcClient.models.list('openrouter')).some((model) =>
+                model.ref.endsWith('cohere/north-mini-code:free'),
+              ),
+            ),
+          { timeout: 15_000 },
+        )
+        .toBe(true);
+      fakeProvider.setResponses([
+        textTurn('golden-reply-one', true),
+        textTurn('golden-reply-two', true),
+      ]);
+      const modelRef = 'openrouter/cohere/north-mini-code:free';
+      const session = await createSessionViaUi(
+        page,
+        'Packaged golden path',
+        'Auto-Free',
+        modelRef,
+        fixtureRepoName,
+        { keepUntrusted: true },
+      );
+      await page.evaluate((id) => {
+        window.location.hash = `/s/${id}`;
+      }, session.id);
+      await page.waitForURL((url) => url.hash === `#/s/${session.id}`, { timeout: 15_000 });
+      const composer = page.getByRole('textbox', { name: 'Message Ferry' });
+      let trustAnswered = false;
+      const sendAndWait = async (prompt, reply) => {
+        const startedAt = Date.now();
+        await composer.fill(prompt);
+        await composer.press('Enter');
+        if (!trustAnswered) {
+          // First message in a new folder asks to trust it; nothing is sent until the user agrees.
+          const trustDialog = page.getByRole('alertdialog', { name: /^Trust / });
+          await expect(trustDialog).toBeVisible({ timeout: 5_000 });
+          await trustDialog.getByRole('button', { name: 'Trust folder' }).click();
+          trustAnswered = true;
+        }
+        await expect
+          .poll(
+            () =>
+              page.evaluate(
+                async ({ id, expectedReply }) => {
+                  const detail = await window.ferryRpcClient.sessions.get(id);
+                  return (
+                    detail.session.status === 'idle' &&
+                    !detail.session.inFlight &&
+                    detail.messages.some(
+                      (message) =>
+                        message.role === 'assistant' &&
+                        message.parts.some(
+                          (part) => part.type === 'text' && part.text.includes(expectedReply),
+                        ),
+                    )
+                  );
+                },
+                { id: session.id, expectedReply: reply },
+              ),
+            { timeout: 10_000 },
+          )
+          .toBe(true);
+        assert.ok(
+          Date.now() - startedAt <= 10_000,
+          `${reply} exceeded the 10 second response limit`,
+        );
+      };
+      await sendAndWait('Reply with golden-reply-one', 'golden-reply-one');
+      await sendAndWait('Reply with golden-reply-two', 'golden-reply-two');
+      assertGoldenTranscript(
+        await page.evaluate((id) => window.ferryRpcClient.sessions.get(id), session.id),
+        ['golden-reply-one', 'golden-reply-two'],
+      );
+
+      failureStep = 'golden-cloud';
+      await page.getByRole('button', { name: 'User menu' }).click();
+      await page.getByRole('menuitem', { name: 'Settings' }).click();
+      await page.getByRole('button', { name: 'Storage & Cloud', exact: true }).click();
+      await expect(
+        page.getByRole('radio', { name: 'Cloud — Coming soon', exact: true }),
+      ).toBeDisabled();
+      const cloudSetupRejected = await page.evaluate(async () => {
+        try {
+          await window.ferryRpcClient.cloud.setStorageMode({ mode: 'cloud' });
+          return false;
+        } catch (error) {
+          return /coming soon/i.test(error.message);
+        }
+      });
+      assert.equal(cloudSetupRejected, true, 'Core must also reject new Cloud setup');
+      await expect
+        .poll(() => page.evaluate(() => window.ferryRpcClient.cloud.status()), { timeout: 10_000 })
+        .toMatchObject({ storageMode: 'local' });
+      assert.equal(
+        (await page.evaluate(() => window.ferryRpcClient.settings.get())).storageMode,
+        'local',
+      );
+      console.log(
+        'PASS packaged golden path: onboarding verification, two project replies, a Recent reply, and Coming soon Cloud setup rejected through UI and Core',
+      );
+      throw goldenPathComplete;
+    }
     if (phase === 'core-flows') {
       await page.evaluate(async () => {
         await window.ferryRpcClient.settings.update({ theme: 'dark' });
@@ -642,6 +929,7 @@ try {
           document.documentElement.dataset.theme === 'dark',
       );
       await page.getByRole('button', { name: 'User menu' }).click();
+      await page.getByRole('menuitem', { name: 'Theme', exact: true }).hover();
       await page.getByRole('menuitemradio', { name: 'Light', exact: true }).click();
       await page.waitForFunction(
         async () => (await window.ferryRpcClient.settings.get()).theme === 'light',
@@ -653,20 +941,19 @@ try {
       page = core.page;
       activePage = page;
       await openRenderer(page);
-      await page.getByRole('button', { name: 'Library', exact: true }).click();
-      const reopenedProject = page.getByRole('button', {
-        name: `Open project ${fixtureRepoName}`,
-        exact: true,
-      });
-      await reopenedProject.click();
-      await expect(page.getByRole('heading', { name: fixtureRepoName }).last()).toBeVisible();
+      await expect(
+        page
+          .getByRole('region', { name: 'Projects' })
+          .getByRole('button', { name: new RegExp(`^${fixtureRepoName}`) })
+          .first(),
+      ).toBeVisible();
       await page.waitForFunction(
         async () =>
           (await window.ferryRpcClient.settings.get()).theme === 'light' &&
           document.documentElement.dataset.theme === 'light',
       );
       console.log(
-        'e2e real domains: setting survives desktop restart and workspace remains in Library OK',
+        'e2e real domains: setting survives desktop restart and the project stays in the sidebar OK',
       );
     }
 
@@ -1404,7 +1691,11 @@ try {
             );
           return {
             sendResult: window.e2ePaidSendResult ?? { state: 'missing' },
-            session: { status: detail.session.status, modelRef: detail.session.modelRef, messages },
+            session: {
+              status: detail.session.status,
+              modelRef: detail.session.modelRef,
+              messages,
+            },
             paidApprovalId: paidApproval?.id ?? null,
           };
         }, livePaidSessionId);
@@ -1578,10 +1869,21 @@ try {
     }
     await stopEmbeddedCore(core);
   } catch (error) {
-    await captureFailureArtifacts(error);
-    throw error;
+    if (error !== goldenPathComplete) {
+      await captureFailureArtifacts(error);
+      throw error;
+    }
   } finally {
     if (application) {
+      if (activePage && !activePage.isClosed()) {
+        const gatewayKeys = await activePage
+          .evaluate(() => window.ferryRpcClient.gateway.listKeys())
+          .catch(() => []);
+        cleanupTestKeyring(
+          testKeyringService,
+          gatewayKeys.map((key) => `gateway:${key.id}`),
+        );
+      }
       application.kill();
       await new Promise((resolve) => application.once('exit', resolve));
       application = undefined;
@@ -1606,4 +1908,5 @@ try {
   });
   await agentFixture.cleanup();
   await fakeProvider?.stop();
+  cleanupTestKeyring(testKeyringService);
 }

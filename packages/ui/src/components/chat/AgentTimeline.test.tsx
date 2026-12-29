@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { AgentEvent } from '@ferry/shared';
+import { RunReportSchema } from '@ferry/shared';
 import { AgentTimeline, buildTimelineLanes } from './AgentTimeline';
 
 const call = (id: string, tool: string): AgentEvent => ({
@@ -25,6 +26,62 @@ const result = (id: string, output: string, truncated = false): AgentEvent => ({
 });
 
 describe('AgentTimeline', () => {
+  it('shows a short-limit wait in the running disclosure label', () => {
+    render(
+      <AgentTimeline
+        isRunning
+        events={[
+          {
+            id: 'wait',
+            type: 'status',
+            status: 'waiting',
+            timestamp: '2026-10-08T12:00:00Z',
+            waitUntil: '2026-10-08T12:00:12Z',
+            message: "Waiting 12s for Groq's per-minute limit",
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByRole('button', { name: /Waiting 12s for Groq/ })).toBeTruthy();
+  });
+  it('shows a persisted run report as one compact worked-for block', () => {
+    const report = RunReportSchema.parse({
+      durationMs: 18000,
+      steps: 3,
+      ownerModel: 'groq/owner',
+      modelsUsed: [
+        { model: 'groq/owner', steps: 2 },
+        { model: 'gemini/alternate', steps: 1 },
+      ],
+      switches: [{ from: 'groq/owner', to: 'gemini/alternate', reason: 'quota', atStep: 3 }],
+      waits: [{ provider: 'groq', seconds: 12, reason: 'per-minute limit' }],
+      failedAttempts: [],
+      tokens: { input: 230, output: 45, reasoning: 9 },
+      filesChanged: [{ path: 'blog.html', sizeBytes: 13, status: 'added' }],
+      outcome: 'completed_with_warnings',
+      warnings: ['Final check skipped: models were busy'],
+      checklist: [
+        {
+          id: 'requirement_1',
+          text: 'Safe headings',
+          status: 'done',
+          evidence: 'Escaping verified',
+        },
+        { id: 'requirement_2', text: 'No overflow', status: 'failed', evidence: '375px overflow' },
+        { id: 'requirement_3', text: 'Screenshot', status: 'skipped', evidence: 'not verified' },
+      ],
+    });
+    render(<AgentTimeline events={[]} report={report} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Worked for 18s' }));
+    const block = screen.getByLabelText('Run report');
+    expect(block.textContent).toContain('Owner: groq/owner');
+    expect(block.textContent).toContain('Waits: groq 12s');
+    expect(block.textContent).toContain('blog.html (13 bytes, added)');
+    expect(block.textContent).toContain('Final check skipped');
+    expect(block.textContent).toContain('✓ Safe headings — Escaping verified');
+    expect(block.textContent).toContain('✗ No overflow — 375px overflow');
+    expect(block.textContent).toContain('– Screenshot — not verified');
+  });
   it('pairs tool results by callId, groups three same-tool calls, and keeps shell calls separate', () => {
     const events = [
       call('a', 'read_file'),
@@ -60,10 +117,32 @@ describe('AgentTimeline', () => {
     );
     const toggle = screen.getByRole('button', { name: /Worked for|Working/ });
     assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-    assert.equal(screen.queryByText('28 chars · ~7 tokens'), null);
+    assert.equal(screen.queryByText('Thought'), null);
     fireEvent.click(toggle);
     assert.equal(toggle.getAttribute('aria-expanded'), 'true');
-    assert.ok(screen.getByText('28 chars · ~7 tokens'));
+    assert.ok(screen.getByText('Thought'));
+  });
+
+  it('sums usage into one row with the context meter', () => {
+    const usage = (id: string, inputTokens: number, outputTokens: number): AgentEvent => ({
+      id,
+      type: 'usage',
+      timestamp: '2026-09-30T10:00:01.000Z',
+      inputTokens,
+      outputTokens,
+    });
+    render(
+      <AgentTimeline
+        events={[usage('u1', 1_000, 50), usage('u2', 1_108, 93)]}
+        contextWindow={128_000}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Worked for/ }));
+    expect(screen.getByText('2.3k tokens')).toBeTruthy();
+    expect(screen.getByText('in 2,108')).toBeTruthy();
+    expect(screen.getByText('out 143')).toBeTruthy();
+    // Context = the last step's prompt and reply: 1,201 of 128k is under 1%, shown as 1%.
+    expect(screen.getByText('1% of 128k')).toBeTruthy();
   });
 
   it('hides tool rows, thinking, and usage until the activity disclosure is expanded', () => {
@@ -88,13 +167,13 @@ describe('AgentTimeline', () => {
     render(<AgentTimeline events={events} />);
     expect(screen.queryByText(/read file calls/)).toBeNull();
     expect(screen.queryByText(/Private reasoning details/)).toBeNull();
-    expect(screen.queryByText(/Step usage/)).toBeNull();
+    expect(screen.queryByText(/tokens$/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /Worked for/ }));
     expect(screen.getByText(/3 read file calls/)).toBeTruthy();
     fireEvent.click(screen.getByText(/3 read file calls/));
     expect(screen.getAllByText('read file')).toHaveLength(3);
     expect(screen.getByText('Private reasoning details')).toBeTruthy();
-    expect(screen.getByText(/Step usage/)).toBeTruthy();
+    expect(screen.getByText('10 tokens')).toBeTruthy();
   });
 
   it('shows the active command name in the collapsed running header', () => {
@@ -142,7 +221,7 @@ describe('AgentTimeline', () => {
     );
     expect(
       screen.getByRole('button', {
-        name: /Working\.\.\. (?:\d+s|>1h) - Bound retry delay and add jitter/,
+        name: /Working… (?:\d+s|>1h) · Bound retry delay and add jitter/,
       }),
     ).toBeTruthy();
   });
@@ -162,8 +241,22 @@ describe('AgentTimeline', () => {
       />,
     );
     expect(
-      screen.getByRole('button', { name: /Working\.\.\. (?:\d+s|>1h) - Trace the retry policy/ }),
+      screen.getByRole('button', { name: /Working… (?:\d+s|>1h) · Trace the retry policy/ }),
     ).toBeTruthy();
+  });
+  it('says it is waiting for approval instead of counting up', () => {
+    render(
+      <AgentTimeline
+        events={[]}
+        isRunning
+        waitingForApproval
+        modelName="Gemini 3.8 Flash"
+        startedAt="2026-09-30T10:00:00.000Z"
+        currentStep="Run the suite"
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Waiting for your approval' })).toBeTruthy();
+    expect(screen.queryByText(/Working…/)).toBeNull();
   });
   it('keeps the reasoning-unavailable note inside the collapsed activity', () => {
     render(

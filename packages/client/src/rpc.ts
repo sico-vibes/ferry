@@ -41,6 +41,16 @@ export class RpcError extends Error {
 }
 
 export interface RpcFerryClient extends FerryClient {
+  sessions: FerryClient['sessions'] & {
+    start(input: {
+      workspaceId?: import('@ferry/shared').WorkspaceId | null;
+      profileId?: import('@ferry/shared').ProfileId;
+      modelRef?: import('@ferry/shared').ModelRef | 'auto';
+      effort?: import('@ferry/shared').Effort | null;
+      text: string;
+      attachments?: { name: string; text: string }[];
+    }): Promise<import('@ferry/shared').Session>;
+  };
   readonly hello: Promise<HelloResult>;
   readonly implementedMethods: ReadonlySet<string>;
   close(): void;
@@ -137,10 +147,23 @@ export function createRpcFerryClient(
     if (closed) throw new RpcError('RPC client is closed', -32000, 'unavailable');
     const id = ++nextId;
     return await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new RpcError(`RPC request timed out: ${method}`, -32001, 'timeout'));
-      }, timeoutMs);
+      const timer = setTimeout(
+        () => {
+          pending.delete(id);
+          reject(new RpcError(`RPC request timed out: ${method}`, -32001, 'timeout'));
+        },
+        method === 'oauth.login'
+          ? Math.max(timeoutMs, 10 * 60_000 + 5_000)
+          : method === 'gateway.testConnection'
+            ? Math.max(timeoutMs, 155_000)
+            : method === 'providers.verifyZenCli'
+              ? Math.max(timeoutMs, 40_000)
+              : method === 'providers.zenCliStatus'
+                ? Math.max(timeoutMs, 20_000)
+                : method === 'cliConnections.refresh' || method === 'cliConnections.verify'
+                  ? Math.max(timeoutMs, 45_000)
+                  : timeoutMs,
+      );
       pending.set(id, { resolve, reject, timer });
       transport.send({ jsonrpc: '2.0', id, method, params });
     });
@@ -351,6 +374,17 @@ export interface HybridFerryClient extends FerryClient {
   setRealDomains(domains: readonly string[]): void;
   getRealDomains(): string[];
 }
+
+/** Select the renderer client while keeping Electron entirely on the engine RPC transport. */
+export function createRendererFerryClient(
+  mock: FerryClient,
+  rpc: FerryClient,
+  isElectron: boolean,
+  realDomains: readonly string[],
+): FerryClient {
+  return isElectron ? rpc : createHybridClient(mock, rpc, realDomains);
+}
+
 export function createHybridClient(
   mock: FerryClient,
   rpc: FerryClient,
@@ -374,7 +408,11 @@ export function createHybridClient(
             handler: (payload: FerryEvents[E]) => void,
           ) => {
             const domain =
-              event.startsWith('session.') || event === 'task.updated'
+              event.startsWith('session.') ||
+              event === 'task.updated' ||
+              event === 'agent.event' ||
+              event === 'run.completed' ||
+              event === 'routing.explain'
                 ? 'sessions'
                 : event === 'settings.updated'
                   ? 'settings'
@@ -382,19 +420,23 @@ export function createHybridClient(
                     ? 'workspaces'
                     : event === 'approval.request'
                       ? 'sessions'
-                      : event === 'mcp.status'
-                        ? 'mcp'
-                        : event === 'quota.updated'
-                          ? 'quota'
-                          : event === 'provider.updated'
-                            ? 'providers'
-                            : event === 'delegation.updated'
-                              ? 'delegation'
-                              : event === 'oauth.progress'
-                                ? 'oauth'
-                                : event === 'workspace.updated'
-                                  ? 'workspaces'
-                                  : '';
+                      : event === 'approvals.pending.updated'
+                        ? 'approvals'
+                        : event.startsWith('cliConnections.')
+                          ? 'cliConnections'
+                          : event === 'mcp.status'
+                            ? 'mcp'
+                            : event.startsWith('quota.')
+                              ? 'quota'
+                              : event === 'provider.updated' || event === 'providers.health.updated'
+                                ? 'providers'
+                                : event === 'delegation.updated'
+                                  ? 'delegation'
+                                  : event === 'oauth.progress'
+                                    ? 'oauth'
+                                    : event === 'workspace.updated'
+                                      ? 'workspaces'
+                                      : '';
             return (real.has(domain) ? rpc : mock).on(event, handler);
           };
         if (typeof key !== 'string') return undefined;

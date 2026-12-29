@@ -1,9 +1,9 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createRpcFerryClient } from '@ferry/client';
 import { createCoreHost, createMemoryTransportPair } from '../src/index.js';
-import { newId } from '@ferry/shared';
+import { ModelRefSchema, newId } from '@ferry/shared';
 import type { Message, Session } from '@ferry/shared';
 import {
   cancelAndSettle,
@@ -14,6 +14,7 @@ import {
   toolTurn,
   waitFor,
 } from './qa-w3-harness.js';
+import { getGatewayController } from '../src/gateway.js';
 
 describe('QA W3 sessions: run lifecycle and races', () => {
   it('persists picker model selection as manual and Auto selection as unpinned', async () => {
@@ -22,39 +23,219 @@ describe('QA W3 sessions: run lifecycle and races', () => {
       const session = await h.rpc.sessions.create({ workspaceId: h.workspaceId });
       const model = h.services.models.list('openrouter').find((candidate) => candidate.toolCalling);
       if (!model) throw new Error('OpenRouter fixture has no tool-capable model');
+      // The fixture lists one OpenRouter model; borrow a second from the catalog as the served one.
+      const servedModel = h.services.catalog.models.find(
+        (candidate) => candidate.providerId === 'openrouter' && candidate.ref !== model.ref,
+      );
+      if (!servedModel) throw new Error('Catalog needs a second OpenRouter model');
+      h.services.models.replace('openrouter', [
+        ...h.services.models.list('openrouter'),
+        servedModel,
+      ]);
+      h.services.sessions.put({ ...session, modelRef: servedModel.ref });
 
       await h.rpc.models.select(session.id, model.ref);
       expect((await h.rpc.sessions.get(session.id)).session).toMatchObject({
         pinnedModelRef: model.ref,
-        modelRef: model.ref,
+        modelRef: servedModel.ref,
       });
       await h.rpc.models.select(session.id, 'auto');
       expect((await h.rpc.sessions.get(session.id)).session).toMatchObject({
         pinnedModelRef: null,
-        modelRef: model.ref,
+        modelRef: servedModel.ref,
       });
     } finally {
       await h.close();
     }
   }, 30_000);
 
-  it('rejects a second send while a run is active instead of starting a second loop', async () => {
-    const h = await startHarness({
-      turns: [textTurn('one two three four five', { delayMs: 200 })],
-    });
+  it('runs profile and no-profile sessions through a Gateway key and records Gateway attribution', async () => {
+    const h = await startHarness();
     try {
-      const session = await h.rpc.sessions.create({ workspaceId: h.workspaceId });
-      const first = h.rpc.sessions.send(session.id, { text: 'first prompt' });
-      await waitFor(async () => (await sessionStatus(h.rpc, session.id)) === 'running');
-      await expect(
-        h.rpc.sessions.send(session.id, { text: 'second prompt' }),
-      ).rejects.toMatchObject({ code: -32010, kind: 'conflict' });
-      await first;
-      await cancelAndSettle(h, session.id);
+      await h.rpc.gateway.setSettings({ enabled: true, port: 0, allowLan: false });
+      const profileKey = await h.rpc.gateway.createKey({
+        name: 'Profile key',
+        profile: 'auto-free',
+      });
+      const noProfileKey = await h.rpc.gateway.createKey({
+        name: 'Picked model key',
+        profile: 'none',
+      });
+      const pickedModel = h.services.models.list('openrouter').find((model) => model.toolCalling);
+      if (!pickedModel) throw new Error('OpenRouter fixture has no tool-capable model');
+      await h.rpc.gateway.updateKey({
+        id: noProfileKey.key.id,
+        patch: { allowedModels: [pickedModel.ref] },
+      });
+      const profileSession = await h.rpc.sessions.create({ workspaceId: h.workspaceId });
+      await h.rpc.models.select(
+        profileSession.id,
+        ModelRefSchema.parse(`gateway/${profileKey.key.id}`),
+      );
+      await h.rpc.sessions.send(profileSession.id, { text: 'route through the profile key' });
+      await waitFor(async () => (await sessionStatus(h.rpc, profileSession.id)) === 'idle');
+      expect(getGatewayController(h.services)?.activeInternalTokenCount()).toBe(0);
+
+      const noProfileSession = await h.rpc.sessions.create({ workspaceId: h.workspaceId });
+      await h.rpc.models.select(
+        noProfileSession.id,
+        ModelRefSchema.parse(`gateway/${noProfileKey.key.id}`),
+      );
+      await h.rpc.sessions.send(noProfileSession.id, {
+        text: 'route through the picked model key',
+      });
+      await waitFor(async () => (await sessionStatus(h.rpc, noProfileSession.id)) === 'idle');
+
+      const profileAssistant = (await h.rpc.sessions.get(profileSession.id)).messages.at(-1);
+      const noProfileAssistant = (await h.rpc.sessions.get(noProfileSession.id)).messages.at(-1);
+      expect(profileAssistant).toMatchObject({
+        role: 'assistant',
+        via: { kind: 'gateway', keyId: profileKey.key.id, keyName: 'Profile key' },
+      });
+      expect(profileAssistant?.modelRef).toBeTruthy();
+      expect(profileAssistant?.modelRef).not.toBe(`gateway/${profileKey.key.id}`);
+      expect(noProfileAssistant).toMatchObject({
+        role: 'assistant',
+        via: { kind: 'gateway', keyId: noProfileKey.key.id, keyName: 'Picked model key' },
+      });
+      const requests = await h.rpc.gateway.requests();
+      expect(requests.filter((request) => request.keyId === profileKey.key.id)).toHaveLength(1);
+      expect(requests).toContainEqual(
+        expect.objectContaining({ keyId: noProfileKey.key.id, requestedModel: pickedModel.ref }),
+      );
+      expect(h.server.requests).toHaveLength(2);
     } finally {
       await h.close();
     }
   }, 60_000);
+
+  it('returns a typed gateway_not_running RPC error before starting a selected Gateway session', async () => {
+    const h = await startHarness();
+    try {
+      const key = await h.rpc.gateway.createKey({
+        name: 'Stopped gateway key',
+        profile: 'auto-free',
+      });
+      const session = await h.rpc.sessions.create({ workspaceId: h.workspaceId });
+      await h.rpc.models.select(session.id, ModelRefSchema.parse(`gateway/${key.key.id}`));
+      await expect(
+        h.rpc.sessions.send(session.id, { text: 'must not call upstream' }),
+      ).rejects.toMatchObject({
+        code: -32050,
+        kind: 'gateway_not_running',
+      });
+      expect(h.server.requests).toHaveLength(0);
+      expect((await h.rpc.sessions.get(session.id)).messages).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  }, 30_000);
+
+  it('queues a second send into the running turn instead of starting a second loop', async () => {
+    const h = await startHarness({
+      turns: [
+        textTurn('one two three four five', { delayMs: 200 }),
+        textTurn('Answered the follow-up.'),
+      ],
+    });
+    try {
+      const session = await h.rpc.sessions.create({ workspaceId: h.workspaceId });
+      const first = h.rpc.sessions.send(session.id, { text: 'first prompt' });
+      // Send once the first step is already generating, so the model has not seen it yet.
+      await waitFor(async () =>
+        (await h.rpc.sessions.get(session.id)).messages.some(
+          (message) => message.role === 'assistant',
+        ),
+      );
+      await h.rpc.sessions.send(session.id, { text: 'second prompt' });
+      await first;
+      const answered = async () =>
+        (await h.rpc.sessions.get(session.id)).messages.some((message) =>
+          message.parts.some(
+            (part) => part.type === 'text' && part.text.includes('Answered the follow-up.'),
+          ),
+        );
+      await waitFor(answered);
+      await waitFor(async () => (await sessionStatus(h.rpc, session.id)) === 'idle');
+      const messages = (await h.rpc.sessions.get(session.id)).messages;
+      const texts = messages.map(
+        (message) =>
+          `${message.role}:${message.parts.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('')}`,
+      );
+      expect(texts.filter((text) => text === 'user:second prompt')).toHaveLength(1);
+      const followUp = texts.indexOf('user:second prompt');
+      expect(
+        texts.slice(followUp + 1).some((text) => text.includes('Answered the follow-up.')),
+      ).toBe(true);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  it('returns an accepted send in preparing state before background setup completes', async () => {
+    const h = await startHarness();
+    try {
+      const session = await h.rpc.sessions.create({ workspaceId: h.workspaceId });
+      const startedAt = Date.now();
+      await h.rpc.sessions.send(session.id, { text: 'respond quickly' });
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      const accepted = h.services.sessions.get(session.id);
+      expect(accepted).toMatchObject({ status: 'running', runPhase: 'preparing' });
+      expect((await h.rpc.sessions.get(session.id)).messages.at(-1)?.role).toBe('user');
+      await waitFor(async () => (await sessionStatus(h.rpc, session.id)) === 'idle');
+    } finally {
+      await h.close();
+    }
+  }, 30_000);
+
+  it('rejects untrusted workspaces before adding a prompt, then accepts trust by workspace id', async () => {
+    const h = await startHarness();
+    try {
+      const path = join(h.root, 'untrusted-workspace');
+      await mkdir(path, { recursive: true });
+      const workspace = await h.rpc.workspaces.open(path);
+      expect(workspace).toMatchObject({ trusted: false, riskyRoot: false });
+      const session = await h.rpc.sessions.create({ workspaceId: workspace.id });
+      await expect(
+        h.rpc.sessions.send(session.id, { text: 'do not append yet' }),
+      ).rejects.toMatchObject({
+        code: -32046,
+        kind: 'workspace_untrusted',
+        details: { workspaceId: workspace.id, riskyRoot: false },
+      });
+      expect((await h.rpc.sessions.get(session.id)).messages).toEqual([]);
+      expect(await h.rpc.workspaces.trust(workspace.id)).toMatchObject({ trusted: true });
+      await h.rpc.sessions.send(session.id, { text: 'trusted now' });
+      await waitFor(async () => (await sessionStatus(h.rpc, session.id)) === 'idle');
+    } finally {
+      await h.close();
+    }
+  }, 30_000);
+
+  it('turns background setup failures into an error and releases the session for another send', async () => {
+    const h = await startHarness();
+    try {
+      const session = await h.rpc.sessions.create({ workspaceId: h.workspaceId });
+      const log = vi.spyOn(h.services.telemetry, 'log').mockImplementation(() => {
+        throw new Error('injected preparation failure');
+      });
+      await expect(
+        h.rpc.sessions.send(session.id, { text: 'first attempt' }),
+      ).resolves.toMatchObject({
+        status: 'running',
+        runPhase: 'preparing',
+      });
+      await waitFor(async () => (await sessionStatus(h.rpc, session.id)) === 'error');
+      expect((await h.rpc.sessions.get(session.id)).messages.at(-1)?.parts).toContainEqual(
+        expect.objectContaining({ type: 'error', message: 'injected preparation failure' }),
+      );
+      log.mockRestore();
+      await h.rpc.sessions.send(session.id, { text: 'second attempt' });
+      await waitFor(async () => (await sessionStatus(h.rpc, session.id)) === 'idle');
+    } finally {
+      await h.close();
+    }
+  }, 30_000);
 
   it('treats a second cancel as a no-op and settles the run', async () => {
     const h = await startHarness({ turns: [textTurn('slow response', { delayMs: 200 })] });
@@ -272,14 +453,22 @@ describe('QA W3 sessions: run lifecycle and races', () => {
         if (event.sessionId === session.id) approvals.push(event.part.id);
       });
       await h.rpc.sessions.send(session.id, { text: 'write the file' });
-      await waitFor(async () => (await sessionStatus(h.rpc, session.id)) === 'idle');
+      // This includes native file/checkpoint work and multiple model steps. Slow
+      // Windows runners need more than the harness's short polling default.
+      await waitFor(async () => {
+        if (approvals.length) throw new Error('Full-auto requested a safe-tool approval');
+        const status = await sessionStatus(h.rpc, session.id);
+        if (status === 'error') throw new Error('Full-auto run reached an error status');
+        return status === 'idle';
+      }, 20_000);
       off();
       expect(approvals).toEqual([]);
       expect(await h.rpc.sessions.get(session.id)).toMatchObject({ session: { status: 'idle' } });
+      expect(await readFile(join(h.workspacePath, 'auto.txt'), 'utf8')).toBe('automatic');
     } finally {
       await h.close();
     }
-  }, 30_000);
+  }, 45_000);
 
   it('ignores unapproved project permission mode and allow rules', async () => {
     const h = await startHarness({
@@ -368,6 +557,14 @@ describe('QA W3 sessions: run lifecycle and races', () => {
         return status === 'error' || status === 'idle';
       });
       expect(await sessionStatus(h.rpc, session.id)).toBe('error');
+      const detail = await h.rpc.sessions.get(session.id);
+      expect(detail.session.runReport?.outcome).toBe('error');
+      expect(
+        detail.session.runReport?.failedAttempts.some((attempt) => attempt.kind === 'server'),
+      ).toBe(true);
+      expect(
+        detail.messages.findLast((message) => message.role === 'assistant')?.runReport,
+      ).toEqual(detail.session.runReport);
     } finally {
       await h.close();
     }

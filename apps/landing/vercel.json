@@ -1,5 +1,0 @@
-{
-  "framework": "nextjs",
-  "installCommand": "cd ../.. && pnpm install --filter @ferry/landing... --frozen-lockfile",
-  "buildCommand": "pnpm build"
-}

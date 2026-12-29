@@ -14,6 +14,7 @@ import {
   WorkspaceSchema,
   ProviderSchema,
   ProviderKeySchema,
+  FailureEntrySchema,
   newId,
 } from '@ferry/shared';
 import type {
@@ -26,6 +27,7 @@ import type {
   Workspace,
   WorkspaceId,
 } from '@ferry/shared';
+import { providerLimitsFromProviders } from './limits.js';
 import { TypedEmitter } from './emitter.js';
 import { computeCapacity } from './capacity.js';
 import { systemClock } from './clock.js';
@@ -35,6 +37,7 @@ import { memoryStorage } from './storage.js';
 import type { StorageAdapter } from './storage.js';
 import { MockInjectedError } from './behavior.js';
 import type { MockBehavior } from './behavior.js';
+import { createFailures } from './fixtures/failures.js';
 import { createFixtures } from './fixtures/index.js';
 import { echoRunner } from './scenario.js';
 import type { ScenarioRunner } from './scenario.js';
@@ -79,8 +82,15 @@ const persistenceSchema = (state: unknown) => {
     ]),
   );
   const selections = new Map(value.selections as [string, string][]);
+  const cliVerifiedModels = new Map(
+    (value.cliVerifiedModels as [string, string[]][] | undefined) ?? [],
+  );
   return {
     ...value,
+    requestFailures: ((value.requestFailures as unknown[] | undefined) ?? []).map((row) =>
+      FailureEntrySchema.parse(row),
+    ),
+    failureResets: (value.failureResets as Record<string, string[]> | undefined) ?? {},
     workspaces,
     sessions,
     providers,
@@ -96,6 +106,8 @@ const persistenceSchema = (state: unknown) => {
     messages,
     taskRecords,
     selections,
+    cliVerifiedModels,
+    sessionUsage: (value.sessionUsage as MockState['sessionUsage'] | undefined) ?? [],
   } as Partial<MockState>;
 };
 
@@ -125,6 +137,8 @@ export function createMockStore(options: MockOptions = {}): MockRuntime {
     workspaces: structuredClone(fixtures.workspaces),
     sessions: structuredClone(fixtures.sessions),
     providers: structuredClone(fixtures.providers),
+    requestFailures: createFailures(clock.now()),
+    failureResets: {},
     providerKeys: new Map(),
     models: structuredClone(fixtures.models),
     profiles: structuredClone(fixtures.profiles),
@@ -137,6 +151,8 @@ export function createMockStore(options: MockOptions = {}): MockRuntime {
     mcps: structuredClone(fixtures.mcps),
     delegationRuns: [],
     selections: new Map(),
+    cliVerifiedModels: new Map(),
+    sessionUsage: structuredClone(fixtures.sessionUsage),
   });
   let state = initial();
   try {
@@ -169,6 +185,7 @@ export function createMockStore(options: MockOptions = {}): MockRuntime {
         messages: [...state.messages],
         taskRecords: [...state.taskRecords],
         selections: [...state.selections],
+        cliVerifiedModels: [...state.cliVerifiedModels],
         providerKeys: [...state.providerKeys],
       },
     });
@@ -196,6 +213,11 @@ export function createMockStore(options: MockOptions = {}): MockRuntime {
     nextId(prefix) {
       const suffix = Array.from({ length: 20 }, () => rng.int(0, 35).toString(36)).join('');
       return `${prefix}_${suffix}`;
+    },
+    recordUsage(input) {
+      state.sessionUsage = [...state.sessionUsage, input];
+      syncStore();
+      persist();
     },
     startDelegation(sessionId, laneName, brief) {
       const lane = state.lanes.find((candidate) => candidate.name === laneName);
@@ -245,8 +267,17 @@ export function createMockStore(options: MockOptions = {}): MockRuntime {
     }
     if (behavior.injectErrors && rng.next() < 0.1) throw new MockInjectedError();
   };
+  let previousLimits = JSON.stringify(providerLimitsFromProviders(state.providers));
   const emit = <E extends keyof FerryEvents>(event: E, payload: FerryEvents[E]) => {
     emitter.emit(event, payload);
+    if (event === 'quota.updated' || event === 'provider.updated') {
+      const limits = providerLimitsFromProviders(state.providers);
+      const serialized = JSON.stringify(limits);
+      if (serialized !== previousLimits) {
+        previousLimits = serialized;
+        emitter.emit('quota.limits.updated', limits);
+      }
+    }
   };
   const session = (id: SessionId): Session => {
     const found = state.sessions.find((item) => item.id === id);

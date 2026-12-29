@@ -86,14 +86,14 @@ describe('OAuthProviderRows', () => {
     expect(screen.getByText('Subscription (unofficial)')).toBeTruthy();
     expect(screen.getByText('Gateways')).toBeTruthy();
     expect(screen.getByText('Coming soon', { selector: 'summary' })).toBeTruthy();
-    expect(screen.getByText('Removed from pi-ai.')).toBeTruthy();
+    expect(screen.getByText(/Removed from pi-ai\./)).toBeTruthy();
     expect(screen.getAllByText('1 model').length).toBeGreaterThan(0);
     expect(
       screen.getByRole('button', { name: 'Log in to OpenRouter' }).hasAttribute('disabled'),
     ).toBe(false);
     expect(screen.queryByRole('button', { name: 'Log in to Gemini CLI' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Log in to Kilo' })).toBeNull();
-    await user.click(screen.getByText('Configure…'));
+    await user.click(screen.getByText('Set up'));
     expect(screen.getByRole('textbox', { name: 'Radius gateway URL' })).toBeTruthy();
     const radiusLogin = screen.getByRole('button', { name: 'Log in to Radius' });
     expect(radiusLogin.hasAttribute('disabled')).toBe(true);
@@ -112,5 +112,33 @@ describe('OAuthProviderRows', () => {
     await user.type(screen.getByRole('searchbox', { name: 'Filter OAuth logins' }), 'anthropic');
     expect(screen.getByText('Anthropic Claude Pro/Max')).toBeTruthy();
     expect(screen.queryByText('OpenRouter')).toBeNull();
+  });
+
+  it('says the list failed to load instead of showing an empty filter result', async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+    render(
+      <OAuthProviderRows
+        onLogin={vi.fn()}
+        onLogout={vi.fn()}
+        providers={[]}
+        loadError="Cannot find module pi-ai"
+        onRetry={onRetry}
+      />,
+    );
+    expect(screen.getByRole('alert').textContent).toContain('Couldn’t load sign-ins');
+    expect(screen.queryByText(/No sign-ins match/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
+
+  it('filters case-insensitively and names the query when nothing matches', async () => {
+    const user = userEvent.setup();
+    render(<OAuthProviderRows onLogin={vi.fn()} onLogout={vi.fn()} providers={rows} />);
+    await user.type(screen.getByRole('searchbox', { name: 'Filter OAuth logins' }), 'OPENROUTER');
+    expect(screen.getByText('OpenRouter')).toBeTruthy();
+    await user.clear(screen.getByRole('searchbox', { name: 'Filter OAuth logins' }));
+    await user.type(screen.getByRole('searchbox', { name: 'Filter OAuth logins' }), 'codx');
+    expect(screen.getByText('No sign-ins match “codx”.')).toBeTruthy();
   });
 });

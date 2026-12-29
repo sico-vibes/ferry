@@ -1,9 +1,10 @@
 import * as React from 'react';
 import { cva, type VariantProps } from 'class-variance-authority';
-import { Check, ChevronDown, ChevronRight, Circle } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight } from 'lucide-react';
 import { Command as CommandPrimitive } from 'cmdk';
 import { Toaster as SonnerToaster } from 'sonner';
 import {
+  AlertDialog as AlertDialogPrimitive,
   Checkbox as CheckboxPrimitive,
   Collapsible as CollapsiblePrimitive,
   ContextMenu as ContextMenuPrimitive,
@@ -22,8 +23,46 @@ import { useTheme } from '../../lib/theme';
 
 const focus =
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background';
+// Text fields show the caret only: no ring, outline or glow when focused.
+const fieldFocus = 'focus:outline-none focus-visible:outline-none';
 const surface =
   'ferry-ui border border-border bg-card text-card-foreground shadow-[var(--shadow-popover)]';
+
+export const AlertDialog = AlertDialogPrimitive.Root;
+export const AlertDialogTrigger = AlertDialogPrimitive.Trigger;
+export const AlertDialogPortal = AlertDialogPrimitive.Portal;
+export const AlertDialogCancel = AlertDialogPrimitive.Cancel;
+export const AlertDialogAction = AlertDialogPrimitive.Action;
+export const AlertDialogTitle = AlertDialogPrimitive.Title;
+export const AlertDialogDescription = AlertDialogPrimitive.Description;
+export function AlertDialogOverlay({
+  className,
+  ...props
+}: React.ComponentProps<typeof AlertDialogPrimitive.Overlay>) {
+  return (
+    <AlertDialogPrimitive.Overlay
+      className={cn('fixed inset-0 z-[var(--z-modal-overlay)] bg-[var(--scrim)]', className)}
+      {...props}
+    />
+  );
+}
+export function AlertDialogContent({
+  className,
+  ...props
+}: React.ComponentProps<typeof AlertDialogPrimitive.Content>) {
+  return (
+    <AlertDialogPrimitive.Portal>
+      <AlertDialogOverlay />
+      <AlertDialogPrimitive.Content
+        className={cn(
+          'ferry-ui fixed left-1/2 top-1/2 z-[var(--z-modal)] w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 rounded-card border border-border bg-card p-6 text-card-foreground shadow-[var(--shadow-popover)]',
+          className,
+        )}
+        {...props}
+      />
+    </AlertDialogPrimitive.Portal>
+  );
+}
 const buttonVariants = cva(
   `inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-button text-ui-label transition-colors duration-150 ease-out motion-reduce:transition-none ${focus} disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0`,
   {
@@ -46,8 +85,7 @@ const buttonVariants = cva(
     defaultVariants: { variant: 'default', size: 'md' },
   },
 );
-export type ButtonProps = React.ButtonHTMLAttributes<HTMLButtonElement> &
-  VariantProps<typeof buttonVariants>;
+export type ButtonProps = React.ComponentProps<'button'> & VariantProps<typeof buttonVariants>;
 export function Button({ className, variant, size, type = 'button', ...props }: ButtonProps) {
   return (
     <button type={type} className={cn(buttonVariants({ variant, size }), className)} {...props} />
@@ -129,7 +167,7 @@ export function DialogOverlay({
   return (
     <DialogPrimitive.Overlay
       className={cn(
-        'fixed inset-0 z-50 bg-foreground/35 transition-opacity duration-200 ease-out data-[state=open]:animate-[ferry-ui-fade-in_200ms_ease-out_both] data-[state=closed]:animate-[ferry-ui-fade-out_200ms_ease-in_both] motion-reduce:animate-none motion-reduce:transition-none',
+        'fixed inset-0 z-50 bg-[var(--scrim)] transition-opacity duration-200 ease-out data-[state=open]:animate-[ferry-ui-fade-in_200ms_ease-out_both] data-[state=closed]:animate-[ferry-ui-fade-out_200ms_ease-in_both] motion-reduce:animate-none motion-reduce:transition-none',
         className,
       )}
       {...props}
@@ -229,7 +267,7 @@ function MenuItem({
   return (
     <DropdownMenuPrimitive.Item
       className={cn(
-        'relative flex min-h-8 cursor-default select-none items-center gap-2 rounded-control px-2 text-ui-body outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground [&_svg]:size-4',
+        'relative flex min-h-8 cursor-default select-none items-center gap-2 rounded-control px-2 py-1.5 text-ui-body outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground [&_svg]:size-4',
         inset && 'pl-8',
         className,
       )}
@@ -254,7 +292,7 @@ export function DropdownMenuSubTrigger({
   return (
     <DropdownMenuPrimitive.SubTrigger
       className={cn(
-        'flex min-h-8 items-center rounded-control px-2 text-ui-body outline-none data-[state=open]:bg-accent',
+        'flex min-h-8 items-center gap-2 rounded-control px-2 text-ui-body outline-none data-[state=open]:bg-accent [&_svg]:size-4',
         className,
       )}
       {...props}
@@ -339,7 +377,7 @@ export function DropdownMenuRadioItem({
     >
       <span className="absolute left-2 flex size-4 items-center justify-center">
         <DropdownMenuPrimitive.ItemIndicator>
-          <Circle className="size-2 fill-current" strokeWidth={1.75} />
+          <Check className="size-4" strokeWidth={1.75} />
         </DropdownMenuPrimitive.ItemIndicator>
       </span>
       {children}
@@ -375,10 +413,7 @@ export function DropdownMenuShortcut({
 }: React.HTMLAttributes<HTMLSpanElement>) {
   return (
     <span
-      className={cn(
-        'ml-auto font-mono text-ui-meta tracking-widest text-muted-foreground',
-        className,
-      )}
+      className={cn('ml-auto pl-4 font-sans text-ui-meta text-muted-foreground', className)}
       {...props}
     />
   );
@@ -503,7 +538,7 @@ export function TooltipContent({
       <TooltipPrimitive.Content
         sideOffset={sideOffset}
         className={cn(
-          'ferry-ui z-50 rounded-control bg-foreground px-3 py-1.5 text-ui-meta text-background shadow-[var(--shadow-popover)]',
+          'ferry-ui z-50 rounded-control border border-border bg-popover px-3 py-1.5 text-ui-meta text-popover-foreground shadow-[var(--shadow-popover)]',
           className,
         )}
         {...props}
@@ -609,10 +644,7 @@ export function CommandItem({
 export function CommandShortcut({ className, ...props }: React.HTMLAttributes<HTMLSpanElement>) {
   return (
     <span
-      className={cn(
-        'ml-auto font-mono text-ui-meta tracking-widest text-muted-foreground',
-        className,
-      )}
+      className={cn('ml-auto pl-4 font-sans text-ui-meta text-muted-foreground', className)}
       {...props}
     />
   );
@@ -793,7 +825,7 @@ export const Input = React.forwardRef<HTMLInputElement, React.ComponentProps<'in
       type={type}
       className={cn(
         'flex h-9 w-full rounded-control border border-input bg-background px-3 py-1 text-ui-body placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50',
-        focus,
+        fieldFocus,
         className,
       )}
       {...props}
@@ -807,7 +839,7 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, React.ComponentPro
       ref={ref}
       className={cn(
         'flex min-h-20 w-full rounded-control border border-input bg-background px-3 py-2 text-ui-body  placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50',
-        focus,
+        fieldFocus,
         className,
       )}
       {...props}
@@ -904,15 +936,8 @@ export function SelectSeparator({
 
 export function Switch({ className, ...props }: React.ComponentProps<typeof SwitchPrimitive.Root>) {
   return (
-    <SwitchPrimitive.Root
-      className={cn(
-        'peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent bg-muted transition-colors duration-150 ease-out data-[state=checked]:bg-primary data-[state=unchecked]:bg-input disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none',
-        focus,
-        className,
-      )}
-      {...props}
-    >
-      <SwitchPrimitive.Thumb className="pointer-events-none block size-4 rounded-full bg-background ring-0 transition-transform duration-150 ease-out data-[state=checked]:translate-x-4 data-[state=unchecked]:translate-x-0 motion-reduce:transition-none" />
+    <SwitchPrimitive.Root className={cn('ferry-switch peer', focus, className)} {...props}>
+      <SwitchPrimitive.Thumb className="ferry-switch-thumb" />
     </SwitchPrimitive.Root>
   );
 }

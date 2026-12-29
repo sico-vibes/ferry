@@ -1,8 +1,12 @@
-import { access, readFile, readdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
 import { parse } from 'yaml';
+import { resolveFerryRuntimePaths } from '@ferry/shared/electron-paths';
 import { loadCapabilityRegistry, normalizeModelId } from './registry.js';
+import { reasoningEffortsForModel } from './reasoning.js';
+export { reasoningEffortsForModel, advertisesReasoning } from './reasoning.js';
 import { loadQualityPriors, qualityPenaltyForModel, resolveQualityFamily } from './quality.js';
 import {
   ModelInfoSchema,
@@ -20,7 +24,6 @@ import {
 } from '@ferry/shared';
 import { z } from 'zod';
 
-const here = dirname(fileURLToPath(import.meta.url));
 const WindowSchema = z.object({
   scope: z.enum(['provider', 'model']),
   model: z.string().optional(),
@@ -117,6 +120,11 @@ interface SnapshotModel {
   reasoning?: boolean;
   limit?: { context?: number; output?: number };
   cost?: { input?: number; output?: number; cache_read?: number };
+  description?: string;
+  release_date?: string;
+  knowledge?: string;
+  open_weights?: boolean;
+  modalities?: { input?: string[]; output?: string[] };
 }
 interface SnapshotProvider {
   name?: string;
@@ -132,8 +140,16 @@ export function normalizeModels(
   const result: ModelInfo[] = [];
   if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) return result;
   for (const [snapshotProviderId, provider] of Object.entries(snapshot as Snapshot)) {
-    const providerId = snapshotProviderId === 'google' ? 'gemini' : snapshotProviderId;
+    const providerId =
+      snapshotProviderId === 'google'
+        ? 'gemini'
+        : snapshotProviderId === 'xai'
+          ? 'xai-api'
+          : snapshotProviderId === 'moonshotai'
+            ? 'moonshot'
+            : snapshotProviderId;
     for (const model of Object.values(provider.models ?? {})) {
+      if (model.modalities?.output && !model.modalities.output.includes('text')) continue;
       const ref = `${providerId}/${model.id}`;
       const tierInfo = tiers[ref] ?? tiers[model.id];
       const plan = providerPlans.find((providerPlan) => providerPlan.provider === providerId);
@@ -147,6 +163,12 @@ export function normalizeModels(
         maxOutput: model.limit?.output ?? Math.min(model.limit?.context ?? 8192, 4096),
         toolCalling: model.tool_call ?? false,
         reasoning: model.reasoning ?? false,
+        reasoningEfforts: reasoningEffortsForModel({
+          provider: providerId,
+          id: model.id,
+          reasoning: model.reasoning,
+          metadata: model as unknown as Record<string, unknown>,
+        }),
         free: isModelFreeForPlan(
           {
             id: ProviderIdSchema.parse(providerId),
@@ -178,6 +200,11 @@ export function normalizeModels(
           ? {}
           : { priceCachedInPerM: model.cost.cache_read }),
         cachedInputRatio: 1,
+        ...(model.description ? { description: model.description } : {}),
+        ...(model.release_date ? { releaseDate: model.release_date } : {}),
+        ...(model.knowledge ? { knowledgeCutoff: model.knowledge } : {}),
+        ...(typeof model.open_weights === 'boolean' ? { openWeights: model.open_weights } : {}),
+        ...(model.modalities?.input ? { inputModalities: model.modalities.input } : {}),
       });
       if (normalized.success) result.push(normalized.data);
     }
@@ -193,10 +220,14 @@ export async function loadCatalog(
     now?: Date;
   } = {},
 ): Promise<Catalog & { warnings: string[] }> {
-  const bundledData = join(here, 'data');
-  const data = await access(bundledData)
-    .then(() => bundledData)
-    .catch(() => join(here, '..', 'data'));
+  const runtimePaths = resolveFerryRuntimePaths({
+    entryFilePath: fileURLToPath(import.meta.url),
+    execPath: process.execPath,
+    env: process.env,
+    resourcesPath: (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
+    exists: existsSync,
+  });
+  const data = runtimePaths.catalogDataDirectory;
   const [snapshotText, tierText, files] = await Promise.all([
     readFile(join(data, 'models.snapshot.json'), 'utf8'),
     readFile(join(data, 'tiers.yaml'), 'utf8'),
@@ -252,6 +283,15 @@ export async function loadCatalog(
       ...model,
       cachedInputRatio: providerCacheRatio ?? model.cachedInputRatio ?? 1,
       toolCalling: capability?.toolCall ?? true,
+      reasoning: capability?.reasoning ?? model.reasoning,
+      reasoningEfforts: reasoningEffortsForModel({
+        provider: model.providerId,
+        id: model.ref.slice(model.providerId.length + 1),
+        reasoning: capability?.reasoning ?? model.reasoning,
+        metadata: options.liveModels?.find(
+          (entry) => `${entry.provider}/${entry.id}` === model.ref,
+        ) ?? { reasoningEfforts: capability?.reasoningEfforts ?? model.reasoningEfforts },
+      }),
       ...(capability ? { capability } : {}),
       quality: score,
       qualityConfidence: confidence,

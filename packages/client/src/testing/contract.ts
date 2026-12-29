@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CapacitySummarySchema,
+  ProviderLimitsSchema,
   AcpAgentDetectionSchema,
   CheckpointSchema,
   McpServerSchema,
@@ -9,6 +10,7 @@ import {
   OptimizerStatsSchema,
   ProfileSchema,
   ProviderSchema,
+  ProviderFailuresSchema,
   SessionDetailSchema,
   SessionSchema,
   SettingsSchema,
@@ -78,6 +80,7 @@ export function runFerryClientContract(
       if (includes('providers'))
         for (const x of await client.providers.list())
           expect(() => ProviderSchema.parse(x)).not.toThrow();
+      if (includes('providers')) ProviderFailuresSchema.parse(await client.providers.failures());
       if (includes('models'))
         for (const x of await client.models.list())
           expect(() => ModelInfoSchema.parse(x)).not.toThrow();
@@ -97,6 +100,7 @@ export function runFerryClientContract(
       if (includes('settings')) SettingsSchema.parse(await client.settings.get());
       if (includes('quota')) {
         CapacitySummarySchema.parse(await client.quota.capacity());
+        for (const limits of await client.quota.limits()) ProviderLimitsSchema.parse(limits);
         expect(
           (await client.quota.history(2)).every(
             (x) => UsageHistoryPointSchema.safeParse(x).success,
@@ -133,6 +137,8 @@ export function runFerryClientContract(
       expect(session.title).toBe('Renamed');
       expect((await client.sessions.setStarred(session.id, true)).starred).toBe(true);
       expect((await client.sessions.setPinned(session.id, true)).pinned).toBe(true);
+      expect((await client.sessions.setEffort(session.id, 'high')).effort).toBe('high');
+      expect((await client.sessions.setEffort(session.id, null)).effort).toBeNull();
       await client.sessions.remove(session.id);
       expect((await client.sessions.list()).some((x) => x.id === session.id)).toBe(false);
     });

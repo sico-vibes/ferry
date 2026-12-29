@@ -4,6 +4,14 @@ Third-party software and attribution notices
 Code adaptations
 ----------------
 
+packages/optimizer/src/caveman/ adapts the English Caveman rules, preservation,
+language detection, and output modes from OmniRoute, MIT License,
+Copyright (c) 2026 diegosouzapw:
+https://github.com/diegosouzapw/OmniRoute
+Output style contract: JuliusBrussee/caveman, MIT License.
+https://github.com/JuliusBrussee/caveman
+The MIT license text below applies to these adaptations.
+
 packages/router/src/resilience.ts adapts 429 classification and reset-hint
 patterns from OmniRoute, MIT License:
 https://github.com/diegosouzapw/OmniRoute/blob/release/v3.8.51/src/shared/utils/classify429.ts
@@ -15,6 +23,11 @@ https://github.com/tashfeenahmed/freellmapi
 
 The project includes @earendil-works/pi-ai 0.87.1, MIT License. Copyright (c)
 Mario Zechner and contributors.
+
+packages/ui/src/assets/providers/*.svg are provider and model-lab logos copied
+from @lobehub/icons-static-svg 1.95.1 (LobeHub, MIT License):
+https://github.com/lobehub/lobe-icons. The logos are trademarks of their
+respective owners and are used only to identify those services.
 
 Attribution and reference material
 ----------------------------------

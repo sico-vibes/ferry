@@ -11,6 +11,11 @@ import {
 } from './ids.js';
 import { ProviderFailureFamilySchema } from './quota.js';
 import { AgentEventSchema } from './agent-event.js';
+import { EffortSchema } from './provider.js';
+import { CliOptionSchema } from './cli-connection.js';
+import { RunReportSchema } from './run-report.js';
+import { PlanItemSchema } from './plan.js';
+export { PlanItemSchema, type PlanItem } from './plan.js';
 export const SessionStatusSchema = z.enum([
   'idle',
   'running',
@@ -21,21 +26,30 @@ export const SessionStatusSchema = z.enum([
 export type SessionStatus = z.infer<typeof SessionStatusSchema>;
 export const SessionSchema = z.object({
   id: SessionIdSchema,
-  workspaceId: WorkspaceIdSchema,
+  workspaceId: WorkspaceIdSchema.nullable().optional(),
   title: z.string(),
   preview: z.string(),
   profileId: ProfileIdSchema,
   modelRef: ModelRefSchema.nullable(),
   pinnedModelRef: ModelRefSchema.nullable().default(null),
+  effort: EffortSchema.nullable().optional(),
+  /** Per-conversation CLI options keyed by the selected model ref. */
+  cliOptions: z.record(ModelRefSchema, CliOptionSchema).optional(),
   starred: z.boolean(),
   pinned: z.boolean(),
+  archived: z.boolean().default(false),
   status: SessionStatusSchema,
+  runPhase: z.enum(['preparing', 'working']).optional(),
   // Independent of status so startup can recover a run even if an error handler
   // persisted a terminal status immediately before the process died.
   inFlight: z.boolean().optional(),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
   agentEvents: z.array(AgentEventSchema).default([]),
+  ownerModelRef: ModelRefSchema.nullable().optional(),
+  /** Model that produced the most recent assistant reply, for the conversation-row logo. */
+  lastReplyModelRef: ModelRefSchema.nullable().optional(),
+  runReport: RunReportSchema.optional(),
 });
 export type Session = z.infer<typeof SessionSchema>;
 export const FileChangeSchema = z.object({
@@ -57,17 +71,32 @@ export const ToolOutputSchema = z.object({
   originalTokens: z.number().int().nonnegative().nullable(),
   filteredTokens: z.number().int().nonnegative().nullable(),
   recoveryHandle: z.string().nullable(),
+  images: z
+    .array(z.object({ path: z.string(), data: z.string(), mimeType: z.literal('image/png') }))
+    .optional(),
 });
 export type ToolOutput = z.infer<typeof ToolOutputSchema>;
 const partBase = { id: PartIdSchema };
 export const MessagePartSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('text'), ...partBase, text: z.string() }),
-  z.object({ type: z.literal('reasoning'), ...partBase, text: z.string() }),
+  z.object({
+    type: z.literal('text'),
+    ...partBase,
+    text: z.string(),
+    producedBy: ModelRefSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('reasoning'),
+    ...partBase,
+    text: z.string(),
+    producedBy: ModelRefSchema.optional(),
+    providerMetadata: z.record(z.string(), z.record(z.string(), z.unknown())).optional(),
+  }),
   z.object({
     type: z.literal('tool_call'),
     ...partBase,
     tool: ToolNameSchema,
     toolCallId: z.string().optional(),
+    producedBy: ModelRefSchema.optional(),
     providerOptions: z.record(z.string(), z.record(z.string(), z.unknown())).optional(),
     title: z.string(),
     args: z.record(z.string(), z.unknown()),
@@ -79,7 +108,7 @@ export const MessagePartSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('approval_request'),
     ...partBase,
-    kind: z.enum(['command', 'edit', 'delegation', 'paid_model']),
+    kind: z.enum(['command', 'edit', 'delegation', 'paid_model', 'model_handover']),
     summary: z.string(),
     detail: z.string(),
     risk: z.enum(['low', 'medium', 'high']),
@@ -93,6 +122,7 @@ export const MessagePartSchema = z.discriminatedUnion('type', [
     reason: z.enum(['quota', 'rate_limit', 'error', 'context', 'capability', 'manual']),
     briefingTokens: z.number().int().nonnegative(),
     explanation: z.string(),
+    trigger: z.enum(['reactive', 'proactive', 'manual']).optional(),
   }),
   z.object({ type: z.literal('delegation'), ...partBase, runId: RunIdSchema }),
   z.object({
@@ -120,22 +150,42 @@ export const MessagePartSchema = z.discriminatedUnion('type', [
         nextCapacity: z.string().optional(),
       })
       .optional(),
-    kind: z.enum(['provider', 'tool', 'permission', 'internal', 'all_candidates_exhausted']),
+    kind: z.enum([
+      'provider',
+      'tool',
+      'permission',
+      'internal',
+      'all_candidates_exhausted',
+      'gateway_not_running',
+    ]),
   }),
 ]);
 export type MessagePart = z.infer<typeof MessagePartSchema>;
 export const MessageSchema = z.object({
+  runReport: RunReportSchema.optional(),
   id: MessageIdSchema,
   sessionId: SessionIdSchema,
   role: z.enum(['user', 'assistant']),
   createdAt: z.iso.datetime(),
   modelRef: ModelRefSchema.nullable(),
+  requestedModelRef: ModelRefSchema.or(z.literal('auto')).nullable().optional(),
+  turnId: z.string().optional(),
+  providerReportedModelId: z.string().nullable().optional(),
+  via: z.object({ kind: z.literal('gateway'), keyId: z.string(), keyName: z.string() }).optional(),
+  interrupted: z.object({ reason: z.string(), at: z.iso.datetime() }).optional(),
   agentRole: z.enum(['planner', 'editor']).optional(),
   modelAttempts: z
     .array(
       z.object({
         model: ModelRefSchema,
         provider: z.string(),
+        id: z.string().optional(),
+        attempt: z.number().int().positive().optional(),
+        providerKeyId: z.string().optional(),
+        outputStarted: z.boolean().optional(),
+        fallbackReason: z.string().optional(),
+        upstreamModel: z.string().optional(),
+        responseModel: z.string().optional(),
         status: z.number().int().nullable(),
         latencyMs: z.number().nonnegative(),
         errorKind: ProviderFailureFamilySchema.nullable(),
@@ -145,12 +195,6 @@ export const MessageSchema = z.object({
   parts: z.array(MessagePartSchema),
 });
 export type Message = z.infer<typeof MessageSchema>;
-export const PlanItemSchema = z.object({
-  id: z.string(),
-  text: z.string(),
-  status: z.enum(['todo', 'doing', 'done', 'blocked']),
-});
-export type PlanItem = z.infer<typeof PlanItemSchema>;
 export const TaskRecordSchema = z.object({
   sessionId: SessionIdSchema,
   goal: z.string(),
@@ -231,3 +275,19 @@ export const CheckpointSchema = z.object({
 });
 export type Checkpoint = z.infer<typeof CheckpointSchema>;
 export const CheckpointDiffSchema = z.string();
+/** Full actionable list of pending approvals across sessions. */
+export const ApprovalsPendingSchema = z.object({
+  entries: z.array(
+    z.object({
+      sessionId: SessionIdSchema,
+      title: z.string(),
+      partId: PartIdSchema,
+      kind: z.enum(['command', 'edit', 'delegation', 'paid_model', 'model_handover']),
+      summary: z.string(),
+      detail: z.string(),
+      risk: z.enum(['low', 'medium', 'high']),
+    }),
+  ),
+  updatedAt: z.iso.datetime(),
+});
+export type ApprovalsPending = z.infer<typeof ApprovalsPendingSchema>;

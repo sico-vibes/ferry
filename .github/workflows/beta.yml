@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+      # Release branches run every gate (incl. the real update path) but never publish.
+      - 'release/**'
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
@@ -30,10 +32,29 @@ jobs:
           cache: pnpm
       - uses: ./.github/actions/setup-msvc-node-gyp
       - run: pnpm install --frozen-lockfile
+      - name: Check Windows PowerShell Unicode and input handling
+        run: pnpm --filter @ferry/desktop exec vitest run src/main/powershell-utf8.test.ts
+      - name: Check browser readiness and cleanup
+        if: ${{ !cancelled() }}
+        run: pnpm --filter @ferry/workspace exec vitest run test/page-check.test.ts test/page-check-navigation.test.ts test/page-check-readiness-qa.test.ts
       - name: Verify workspace
         run: pnpm check
         env:
           TURBO_CONCURRENCY: 2
+      - name: UI invariants (layout and accessibility on key screens)
+        shell: pwsh
+        run: |
+          pnpm --filter @ferry/desktop exec playwright install chromium
+          pnpm --filter @ferry/desktop ui:invariants
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: '0'
+      - name: Upload UI invariant screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-invariants
+          path: apps/desktop/ui-invariants/
+          if-no-files-found: ignore
       - name: Stamp and package beta
         shell: pwsh
         run: |
@@ -44,7 +65,26 @@ jobs:
           "FERRY_RELEASE_TAG=v$version" >> $env:GITHUB_ENV
           pnpm --filter @ferry/desktop dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run packaged golden-path E2E
+        run: node apps/desktop/scripts/e2e-real-domains.mjs
+        env:
+          FERRY_E2E_ONLY: golden-path
+          FERRY_E2E_EXECUTABLE: apps/desktop/release/win-unpacked/Ferry.exe
+      - name: Run installed interactive CLI smoke
+        # Runs with the runner's CI=true on purpose: the interactive CLI must still draw its chat.
+        shell: pwsh
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP ("ferry-cli-smoke-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $data | Out-Null
+          $env:FERRY_SMOKE_CLI = (Resolve-Path 'apps\desktop\release\win-unpacked\resources\cli\ferry.cmd').Path
+          $env:FERRY_SMOKE_EXECUTABLE = (Resolve-Path 'apps\desktop\release\win-unpacked\Ferry.exe').Path
+          $env:FERRY_SMOKE_DATA_DIR = $data
+          node --experimental-strip-types apps/desktop/scripts/cli-interactive-smoke.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run install and real update smoke
+        run: node apps/desktop/scripts/install-smoke.mjs
       - name: Generate notes since the previous beta
+        if: github.ref == 'refs/heads/main'
         id: release-notes
         uses: actions/github-script@v7
         with:
@@ -69,10 +109,12 @@ jobs:
             });
             core.setOutput('body', result.data.body);
       - name: Publish beta prerelease
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ env.FERRY_RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
           name: Ferry ${{ env.FERRY_RELEASE_TAG }}
           prerelease: true
           draft: false

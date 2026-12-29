@@ -1,4 +1,10 @@
 {
+  "pnpm": {
+    "overrides": {
+      "vite@>=8.0.0 <8.4.6": "8.4.6",
+      "vite@>=6.0.0 <6.4.6": "6.4.6"
+    }
+  },
   "name": "ferry",
   "version": "0.9.0",
   "private": true,
@@ -11,6 +17,8 @@
   "scripts": {
     "app": "pnpm --filter @ferry/desktop dev",
     "app:web": "pnpm --filter @ferry/desktop dev:web",
+    "preview:web": "pnpm --filter @ferry/desktop exec vite --config vite.web.config.ts --host 127.0.0.1 --port 5199",
+    "shots:review": "node apps/desktop/scripts/shots-review.mjs",
     "cli": "pnpm --filter @ferry/cli exec node dist/ferry.js",
     "typecheck": "turbo run typecheck",
     "lint": "turbo run lint",
@@ -21,6 +29,9 @@
     "probe:live": "tsx scripts/probe-live.mjs",
     "eval:live": "tsx scripts/eval-live.mjs",
     "bench:optimizers": "tsx scripts/bench-optimizers.mjs",
+    "bench": "node scripts/bench/run.mjs",
+    "bench:self-test": "node scripts/bench/self-test.mjs",
+    "live:conformance": "node scripts/live/provider-conformance.mjs",
     "perf": "pnpm --filter @ferry/desktop perf:all",
     "check": "turbo run typecheck lint test --concurrency=50% && tsc --noEmit -p scripts/tsconfig.json && eslint --no-ignore scripts/eval-live.test.ts && vitest run --config scripts/vitest.config.ts && node scripts/check-text.mjs && prettier --check .",
     "check:tasks": "turbo run typecheck lint test --continue --concurrency=50%",

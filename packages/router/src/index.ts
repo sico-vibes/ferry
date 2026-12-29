@@ -9,7 +9,9 @@ import type {
   Message,
   RoutingSettings,
 } from '@ferry/shared';
-import { isModelFreeForPlan } from '@ferry/shared';
+import { DIRECT_PROFILE_ID, isModelFreeForPlan, isOpenCodeAppModel } from '@ferry/shared';
+import { codingQuality } from './coding-quality.js';
+export * from './coding-quality.js';
 import type { Catalog } from '@ferry/catalog';
 import {
   DEFAULT_AUTO_FREE_CHAIN,
@@ -84,6 +86,8 @@ export interface StepEstimate {
   inputTokens: number;
   /** Token estimate after compaction for context-window fit only; TPM always uses inputTokens. */
   contextTokens?: number;
+  /** Minimum unprunable context: system rules, the current step, tool schemas and safety state. */
+  minimumContext?: number;
   outputTokens?: number;
   requiresTools?: boolean;
   /** Allow callers to provide a step count estimate for explanations and switching. */
@@ -113,6 +117,7 @@ export function classifyStep(ctx: ClassifierContext): StepKind {
 
 const optimizerDefaults = {
   terse: 'off',
+  cavemanInput: 'off',
   toolOutputFilters: false,
   recoveryHandles: false,
   contextHygiene: false,
@@ -125,6 +130,14 @@ const tiers: Record<StepKind, Profile['tierByStep'][StepKind]> = {
   summarize: ['T2', 'T3'],
   review: ['T2', 'T3'],
   long_context: ['T2', 'T3'],
+};
+const allTiers: Record<StepKind, Profile['tierByStep'][StepKind]> = {
+  plan: ['T1', 'T2', 'T3'],
+  edit: ['T1', 'T2', 'T3'],
+  search: ['T1', 'T2', 'T3'],
+  summarize: ['T1', 'T2', 'T3'],
+  review: ['T1', 'T2', 'T3'],
+  long_context: ['T1', 'T2', 'T3'],
 };
 function builtinProfile(
   id: string,
@@ -150,8 +163,13 @@ function builtinProfile(
     paidConfirmation: { preauthorize: false, confirmSubscriptions: false, confirmTrials: false },
     caps: { sessionUsd: null, dailyUsd, monthlyUsd },
     delegationMode: 'suggest',
-    optimizers: { ...optimizerDefaults },
-    ...(name === 'Auto-Free' || name === 'Best Available'
+    optimizers: {
+      ...optimizerDefaults,
+      ...(!paidAllowed && allowedProviders === 'all_free'
+        ? { cavemanInput: 'lite' as const, terse: 'lite' as const }
+        : {}),
+    },
+    ...(name === 'Auto-Free'
       ? {
           fallbackChain: DEFAULT_AUTO_FREE_CHAIN.map((entry) => ({
             ...entry,
@@ -159,8 +177,16 @@ function builtinProfile(
           })),
         }
       : {}),
+    routingObjective:
+      name === 'Fast'
+        ? 'latency'
+        : name === 'Long Context'
+          ? 'context'
+          : name === 'Best Available'
+            ? 'quality'
+            : 'balanced',
     roles: {
-      enabled: name === 'Auto-Free' || name === 'Best Available',
+      enabled: false,
       plannerModelRef: null,
       editorModelRef: null,
       editorFailureThreshold: 2,
@@ -169,10 +195,28 @@ function builtinProfile(
 }
 
 export const BUILTIN_PROFILES: readonly Profile[] = [
+  {
+    ...builtinProfile(
+      DIRECT_PROFILE_ID,
+      'No profile',
+      'Talk to the model you pick. No routing rules, tiers or caps beyond your global settings.',
+      true,
+      'all',
+      allTiers,
+      null,
+      null,
+    ),
+    roles: {
+      enabled: false,
+      plannerModelRef: null,
+      editorModelRef: null,
+      editorFailureThreshold: 2,
+    },
+  },
   builtinProfile(
     'profile_builtin_auto_free',
     'Auto-Free',
-    'Choose the strongest eligible free model.',
+    'Balance suitability, reliability, quota and responsiveness. Prefer measured coding success for edits and verification.',
     false,
     'all_free',
     tiers,
@@ -182,7 +226,7 @@ export const BUILTIN_PROFILES: readonly Profile[] = [
   builtinProfile(
     'profile_builtin_best_available',
     'Best Available',
-    'Use the best eligible model within configured spend caps.',
+    'Prefer the strongest suitable model within the authorized spending policy.',
     true,
     'all',
     tiers,
@@ -192,7 +236,7 @@ export const BUILTIN_PROFILES: readonly Profile[] = [
   builtinProfile(
     'profile_builtin_fast',
     'Fast',
-    'Prefer responsive models for each step.',
+    'Prefer low first-response latency among sufficiently capable, reliable models.',
     false,
     'all_free',
     { ...tiers, plan: ['T1', 'T2'], edit: ['T1', 'T2'], review: ['T1', 'T2'] },
@@ -202,7 +246,7 @@ export const BUILTIN_PROFILES: readonly Profile[] = [
   builtinProfile(
     'profile_builtin_long_context',
     'Long Context',
-    'Prefer models with ample context capacity.',
+    'Safely fit the conversation, tools, attachments and requested output.',
     false,
     'all_free',
     { ...tiers, long_context: ['T2', 'T3'], summarize: ['T2', 'T3'] },
@@ -358,6 +402,12 @@ export interface ScoreInput {
   previousModelRef?: string | null;
   spend?: SpendState;
   spendCaps?: SpendCaps;
+  /**
+   * Admit Included-subscription installed-CLI routes for a profile that does not allow paid API
+   * spend. They are never treated as free: the caller must have validated an explicit profile
+   * `allowSubscriptionCli` opt-in, native surface opt-in and an exact-model verification receipt.
+   */
+  allowIncludedSubscription?: boolean;
   /** Extra context for cache / capability preferences. */
   preferReasoning?: boolean;
   /** Enables text-encoded tool fallback for XML/ReAct capable models. */
@@ -370,6 +420,7 @@ export interface ScoreInput {
   trialOptInProviders?: readonly string[];
   avoidTrainingProviders?: boolean;
   reliability?: readonly import('./techniques.js').ReliabilityObservation[];
+  codingObservations?: readonly import('@ferry/shared').CodingObservation[];
   random?: () => number;
 }
 
@@ -399,6 +450,8 @@ export function scoreModels(input: ScoreInput): ModelCandidate[] {
     weight: number;
   })[] = [];
   for (const model of input.models) {
+    if (input.profile.allowedModelRefs && !input.profile.allowedModelRefs.includes(model.ref))
+      continue;
     const provider = providerById.get(model.providerId);
     if (
       !provider ||
@@ -426,14 +479,31 @@ export function scoreModels(input: ScoreInput): ModelCandidate[] {
       continue;
     const cooldown = provider.cooldownUntil ? Date.parse(provider.cooldownUntil) : 0;
     const coolingUntil = provider.health === 'cooldown' && Number.isFinite(cooldown) ? cooldown : 0;
-    if (model.contextWindow < (input.estimate.contextTokens ?? input.estimate.inputTokens) * 1.2)
+    if (
+      model.contextWindow <
+      Math.max(
+        input.estimate.minimumContext ?? 0,
+        (input.estimate.contextTokens ?? input.estimate.inputTokens) +
+          (input.estimate.outputTokens ?? 0),
+      )
+    )
       continue;
     const toolsSupported = modelSupportsTools(
       model,
       (input.textToolFallbackEnabled ?? input.routing?.textToolFallbackEnabled) === true,
     );
     if ((input.estimate.requiresTools ?? true) && !toolsSupported) continue;
-    if (!providerAllowed(input.profile, provider, model, trialOptIns)) continue;
+    if (
+      !providerAllowed(
+        input.profile,
+        provider,
+        model,
+        trialOptIns,
+        input.routing,
+        input.allowIncludedSubscription === true,
+      )
+    )
+      continue;
     if (!input.profile.tierByStep[input.step].includes(model.tier)) continue;
     const cost = isFreeForRouting(provider, model, trialOptIns)
       ? 0
@@ -469,7 +539,18 @@ export function scoreModels(input: ScoreInput): ModelCandidate[] {
       : prior && prior.toolCalls > 0
         ? (prior.toolCalls - prior.toolCallValidationFailures + 2 * 0.8) / (prior.toolCalls + 2)
         : 0.8;
-    const tierFit = tierFitScore(input.step, model.tier);
+    const tierFit =
+      tierFitScore(input.step, model.tier) +
+      (input.profile.routingObjective === 'context'
+        ? Math.min(
+            1,
+            Math.max(
+              0,
+              model.contextWindow - input.estimate.inputTokens - (input.estimate.outputTokens ?? 0),
+            ) / 262_144,
+          )
+        : 0);
+    const latencyWeight = input.profile.routingObjective === 'latency' ? 40 : 10;
     const headroom =
       remaining === null
         ? 0.5
@@ -482,8 +563,18 @@ export function scoreModels(input: ScoreInput): ModelCandidate[] {
     const qualityConfidence = model.qualityConfidence ?? (model.quality === undefined ? 0.1 : 1);
     const qualityPenalty = model.qualityPenalty ?? 0;
     const qualityScore =
-      ((quality - 0.35) * qualityConfidence - qualityPenalty) * (input.routing?.qualityWeight ?? 4);
-    const coding = codingRank === 0 ? 8 : codingRank === 2 ? -8 : 0;
+      ((quality - 0.35) * qualityConfidence - qualityPenalty) *
+      (input.profile.routingObjective === 'quality'
+        ? Math.max(20, input.routing?.qualityWeight ?? 0)
+        : (input.routing?.qualityWeight ?? 4));
+    const measuredCoding = codingQuality(input.codingObservations ?? [], model.ref, nowMs);
+    const coding =
+      (codingRank === 0 ? 8 : codingRank === 2 ? -8 : 0) +
+      (input.profile.routingObjective === 'balanced' &&
+      ['edit', 'review'].includes(input.step) &&
+      measuredCoding.samples > 0
+        ? 120 * (measuredCoding.score - 0.5)
+        : 0);
     const preference = preferredModelRefs.has(model.ref) ? 4 : 0;
     const affinity =
       (prior?.cacheAffinity ?? 0) * 0.6 + (input.previousModelRef === model.ref ? 0.4 : 0);
@@ -505,7 +596,7 @@ export function scoreModels(input: ScoreInput): ModelCandidate[] {
       (40 * tierFit +
         20 * headroom +
         20 * success +
-        10 * latencyScore +
+        latencyWeight * latencyScore +
         6 * costScore +
         4 * affinity +
         coding +
@@ -517,7 +608,7 @@ export function scoreModels(input: ScoreInput): ModelCandidate[] {
       tierFit: 40 * tierFit,
       headroom: 20 * headroom,
       success: 20 * success,
-      latency: 10 * latencyScore,
+      latency: latencyWeight * latencyScore,
       cost: 6 * costScore,
       affinity: 4 * affinity,
       coding,
@@ -640,6 +731,8 @@ export function explainModelRouting(input: ScoreInput): RoutingExclusion[] {
   return input.models.flatMap((model) => {
     const provider = providerById.get(model.providerId);
     const reasons: string[] = [];
+    if (input.profile.allowedModelRefs && !input.profile.allowedModelRefs.includes(model.ref))
+      reasons.push('model excluded by profile selection');
     if (!provider) reasons.push('provider missing');
     else {
       if (!provider.enabled) reasons.push('provider disabled');
@@ -655,8 +748,8 @@ export function explainModelRouting(input: ScoreInput): RoutingExclusion[] {
       if (provider.health === 'cooldown' && (!Number.isFinite(cooldown) || cooldown > now))
         reasons.push('provider cooldown active');
     }
-    if (model.contextWindow < (input.estimate.contextTokens ?? input.estimate.inputTokens) * 1.2)
-      reasons.push(`context ${String(model.contextWindow)} below estimate`);
+    if (model.contextWindow < (input.estimate.minimumContext ?? 0))
+      reasons.push(`context ${String(model.contextWindow)} below minimum context`);
     const toolsSupported = modelSupportsTools(
       model,
       (input.textToolFallbackEnabled ?? input.routing?.textToolFallbackEnabled) === true,
@@ -670,13 +763,23 @@ export function explainModelRouting(input: ScoreInput): RoutingExclusion[] {
       !isStrictFallbackNameEligible(model, input.verifiedModelRefs ?? [])
     )
       reasons.push('model name excluded from automatic coding routes');
-    if (provider && !input.profile.paidAllowed && !isFreeForRouting(provider, model))
+    const sponsoredIncluded =
+      input.allowIncludedSubscription === true &&
+      provider !== undefined &&
+      isIncludedSubscriptionCli(provider, model);
+    if (
+      provider &&
+      !input.profile.paidAllowed &&
+      !sponsoredIncluded &&
+      !isFreeForRouting(provider, model)
+    )
       reasons.push('model not marked free for this provider plan');
     if (
       !input.profile.paidAllowed &&
       model.priceInPerM === null &&
       model.priceOutPerM === null &&
       provider &&
+      !sponsoredIncluded &&
       !isFreeForRouting(provider, model)
     )
       reasons.push('unknown pricing is not allowed for this provider plan');
@@ -721,6 +824,8 @@ export function explainModelRouting(input: ScoreInput): RoutingExclusion[] {
           provider,
           model,
           input.trialOptInProviders ?? input.routing?.trialOptInProviders ?? [],
+          input.routing,
+          input.allowIncludedSubscription === true,
         ) &&
         !reasons.includes('model not marked free')
       )
@@ -735,17 +840,34 @@ function providerAllowed(
   provider: Provider,
   model: ModelInfo,
   trialOptInProviders: readonly string[],
+  _routing?: RoutingSettings,
+  allowIncludedSubscription = false,
 ): boolean {
   if (provider.tag === 'trial' && !trialOptInProviders.includes(provider.id)) return false;
+  if (isOpenCodeAppModel(model)) return false;
+  const sponsored = allowIncludedSubscription && isIncludedSubscriptionCli(provider, model);
   if (!profile.paidAllowed) {
-    if (provider.freeTierUnsupported || provider.id === 'opencode') return false;
+    if (provider.freeTierUnsupported) return false;
     if (['paid', 'credits'].includes(provider.tag) && provider.id !== 'openrouter') return false;
-    if (!isFreeForRouting(provider, model, trialOptInProviders)) return false;
+    if (!isFreeForRouting(provider, model, trialOptInProviders) && !sponsored) return false;
   }
   if (profile.allowedProviders === 'all') return true;
   if (profile.allowedProviders === 'all_free')
-    return isFreeForRouting(provider, model, trialOptInProviders);
+    return isFreeForRouting(provider, model, trialOptInProviders) || sponsored;
   return profile.allowedProviders.includes(provider.id);
+}
+
+/**
+ * True when `model` is an Included-subscription route served by an installed-CLI provider. It is
+ * never `free` (never carries a zero price) and has no published price list, but it has no marginal
+ * monetary cost either. A profile that explicitly opts in (`allowSubscriptionCli`) may use it for
+ * auto routing strictly after every free route; it must never be treated as a free route itself.
+ */
+export function isIncludedSubscriptionCli(
+  provider: Pick<Provider, 'kind' | 'tag'>,
+  model: Pick<ModelInfo, 'cliCapabilities'>,
+): boolean {
+  return provider.kind === 'cli' && model.cliCapabilities?.billing === 'included_subscription';
 }
 
 export function isFreeForRouting(
@@ -900,11 +1022,17 @@ export function retryDelayMs(
 
 export function shouldStopFallback(input: {
   pinnedModelRef?: string | null;
+  pinnedExhaustion?: 'handover' | 'ask' | 'fail';
   attemptedModelRef: string;
   avoidTrainingProviders?: boolean;
   providerDataUse?: string | null;
 }): boolean {
-  if (input.pinnedModelRef && input.pinnedModelRef === input.attemptedModelRef) return true;
+  if (
+    input.pinnedModelRef &&
+    input.pinnedModelRef === input.attemptedModelRef &&
+    (input.pinnedExhaustion ?? 'handover') !== 'handover'
+  )
+    return true;
   return Boolean(input.avoidTrainingProviders && mayUsePromptsForTraining(input.providerDataUse));
 }
 
@@ -926,6 +1054,15 @@ export interface HandoffMarker {
   briefingTokens: number;
   explanation: string;
 }
+export interface HandoffPacketContext {
+  from: string;
+  to: string;
+  reason: string;
+  failed?: boolean;
+  partialText?: string;
+  omittedContext?: string;
+  unresolvedOperations?: readonly string[];
+}
 export type TokenEstimator = (text: string) => number;
 /** Conservative portable estimator; injectable so the core can pass its canonical shared estimator. */
 export const estimateTextTokens: TokenEstimator = (text) => Math.ceil(text.length / 4);
@@ -936,6 +1073,7 @@ export function buildBriefing(
   targetModel: ModelInfo,
   budgetTokens: number,
   estimateTokens: TokenEstimator = estimateTextTokens,
+  handoff?: HandoffPacketContext,
 ): HandoffBriefing {
   const limitTokens = Math.max(
     0,
@@ -956,7 +1094,32 @@ export function buildBriefing(
         .join('\n'),
     )
     .filter(Boolean);
+  const toolResults = recentTurns
+    .flatMap((message) => message.parts)
+    .filter((part) => part.type === 'tool_call')
+    .slice(-8)
+    .map((part) => {
+      const result = part.output?.text ?? `Tool ended with status ${part.status}.`;
+      const safeResult = result
+        .replace(/<\|([^|]+)\|>/g, '‹|$1|›')
+        .replace(/<tool_call>/gi, '&lt;tool_call&gt;')
+        .replace(/--- (BEGIN|END) UNTRUSTED TOOL RESULT ---/g, '— $1 UNTRUSTED TOOL RESULT —')
+        .replace(/`{3,}/g, (fence) => 'ˋ'.repeat(fence.length));
+      return `- ${part.tool} ${JSON.stringify(part.args)} → ${part.status}:\n--- BEGIN UNTRUSTED TOOL RESULT ---\n${safeResult.slice(0, 300)}\n--- END UNTRUSTED TOOL RESULT ---`;
+    });
   const sections: BriefingSection[] = [
+    ...(handoff
+      ? [
+          {
+            title: 'Handover',
+            content: handoff.partialText
+              ? `You are continuing with ${handoff.to}, after ${handoff.from} stopped (${handoff.reason}). The prior model's cut-off output is unfinished and unverified. Do not repeat it or present it as completed work.`
+              : handoff.failed
+                ? `You are continuing with ${handoff.to}, after ${handoff.from} failed before providing visible output (${handoff.reason}). Do not treat that step as completed.`
+                : `You are continuing with ${handoff.to}, after ${handoff.from} completed its step (${handoff.reason}). Its earlier self-descriptions refer to that model, not you.`,
+          },
+        ]
+      : []),
     { title: 'Goal', content: taskRecord.goal },
     {
       title: 'Plan',
@@ -985,6 +1148,33 @@ export function buildBriefing(
         'None recorded.',
     },
     { title: 'Next step', content: taskRecord.nextStep ?? 'Continue from the current plan.' },
+    ...(handoff?.partialText
+      ? [
+          {
+            title: 'Continuation anchor',
+            content: `The previous model's interrupted reply ended with: “${handoff.partialText.slice(-400)}”. Continue from there without repeating it; verify any claims before relying on them.`,
+          },
+        ]
+      : []),
+    ...(handoff
+      ? [
+          {
+            title: 'Unresolved operations',
+            content: handoff.unresolvedOperations?.join('\n') ?? 'None recorded.',
+          },
+        ]
+      : []),
+    ...(handoff?.omittedContext
+      ? [{ title: 'Context omitted for your window', content: handoff.omittedContext }]
+      : []),
+    ...(handoff
+      ? [
+          {
+            title: 'Tool results so far (most recent first)',
+            content: toolResults.reverse().join('\n') || 'No tool results recorded.',
+          },
+        ]
+      : []),
     { title: 'Recent turns (verbatim)', content: turns.join('\n\n') || 'No recent text turns.' },
     { title: 'Relevant excerpts', content: '' },
   ];

@@ -1,3 +1,4 @@
+import { SkeletonRows } from '@ferry/ui';
 import {
   memo,
   useCallback,
@@ -13,6 +14,8 @@ import { useNavigate, useParams } from '@tanstack/react-router';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type {
   AgentEvent,
+  CliOption,
+  Effort,
   MessagePart,
   ModelRef,
   Provider,
@@ -21,6 +24,7 @@ import type {
   SessionId,
 } from '@ferry/shared';
 import {
+  ActivityRow,
   ApprovalCard,
   AgentTimeline,
   AssistantMessage,
@@ -29,6 +33,7 @@ import {
   Composer,
   DelegationCard,
   EmptyState,
+  ErrorState,
   ErrorPart,
   FerryMark,
   HandoffMarker,
@@ -36,30 +41,29 @@ import {
   ReasoningPart,
   StreamingCursor,
   ToolCallBlock,
-  ToolStepGroup,
   dataUseStatus,
   groupParts,
   UserMessage,
 } from '@ferry/ui';
-import { Bug, BookOpenText, FlaskConical, ListChecks } from 'lucide-react';
 import { useFerryClient } from '../data/client';
-import { listAllModels } from '@ferry/client';
+import { listAllModels, RpcError } from '@ferry/client';
 import { keys, useProfiles, useSessionDetail, useSettings, useWorkspaces } from '../data/queries';
 import { useToasts } from '../state/toasts';
 import { useUI } from '../state/ui';
 import { ComposerModelChip } from './SessionPowerControls';
+import { EffortChip } from './EffortChip';
+import { useComposerInsert } from '../data/composerInsert';
 import { FullOutputDialog } from './FullOutputDialog';
 import { useDisplayName } from './useDisplayName';
+import { ConfirmDialog } from './ConfirmDialog';
+import { HomeStats } from './HomeStats';
+import { ContextStrip } from './ContextStrip';
+import { WorkspaceMenu } from './WorkspaceMenu';
+import { greeting } from './usageSummary';
+import { canScroll, isLatestVisible, readTailGeometry } from './transcriptScroll';
+import { ensureWorkspaceTrusted, SendCancelledError, sendMessage } from '../data/sendMessage';
+import { ArrowDown, Check, Copy } from 'lucide-react';
 
-const starters: Record<string, string> = {
-  'Fix a failing test': 'Find and fix the failing tests in this repo.',
-  'Explain this repo': 'Explain how this repository is structured and where the main flows live.',
-  'Fix failing tests': 'Find and fix the failing tests in this repo.',
-  'Write tests': 'Add focused tests for the behavior that is currently missing.',
-  Refactor: 'Refactor the selected code while preserving its current behavior.',
-  'Review my changes': 'Review my current changes for bugs and missing tests.',
-  'Plan a feature': 'Help me plan this feature and identify the files it will touch.',
-};
 const warnedOAuthRuns = new Set<string>();
 const warnedTrainingSessions = new Set<string>();
 
@@ -106,11 +110,48 @@ function warnTrainingUseOnce(
   });
 }
 
+function handoffReasonLabel(reason: string): string {
+  switch (reason) {
+    case 'quota':
+      return 'usage limit';
+    case 'rate_limit':
+      return 'rate limit';
+    case 'context':
+      return 'context limit';
+    case 'capability':
+      return 'tool capability';
+    case 'manual':
+      return 'manual model choice';
+    default:
+      return 'provider error';
+  }
+}
+
+export function InterruptedFooter({ reason }: { reason: string }) {
+  const rawSummary = reason.split(':', 1)[0]?.replaceAll('_', ' ').trim() ?? '';
+  const normalized = rawSummary.toLocaleLowerCase();
+  const summary =
+    normalized === 'quota' ||
+    normalized.startsWith('quota exhausted') ||
+    normalized.includes('usage limit')
+      ? 'usage limit'
+      : normalized.startsWith('rate limit')
+        ? 'rate limit'
+        : rawSummary;
+  return (
+    <p className="mt-2 text-meta text-text-3" role="status">
+      Stopped: {summary || 'provider error'}
+    </p>
+  );
+}
+
 function shortModel(
   ref: string | null | undefined,
   models: { ref: string; name: string }[],
 ): string {
-  if (!ref) return models[0]?.name.split(' ').slice(-1)[0] ?? 'GLM-5.3';
+  // No model yet (a new chat before its first reply): say nothing rather than naming an arbitrary
+  // catalog model, which showed up as "01-ai/yi-large".
+  if (!ref) return '';
   const model = models.find((item) => item.ref === ref);
   return model?.name ?? ref.split('/').at(-1) ?? ref;
 }
@@ -233,36 +274,55 @@ export function HomeCanvas() {
   const { data: settings } = useSettings();
   const displayName = useDisplayName();
   const [prompt, setPrompt] = useState('');
+  useComposerInsert(setPrompt);
   const [draftProfileId, setDraftProfileId] = useState<string | null>(null);
   const [draftModelRef, setDraftModelRef] = useState<ModelRef | null>(null);
+  const [draftCliOptions, setDraftCliOptions] = useState<CliOption | null>(null);
+  const [draftEffort, setDraftEffort] = useState<Effort | null>(null);
   const activeProfile = profiles.find(
     (profile) => profile.id === (draftProfileId ?? settings?.activeProfileId),
   );
-  const activeModel = models[0]?.name ?? 'GLM-5.3';
+  const activeModel = '';
   const draftModel = models.find((model) => model.ref === draftModelRef);
-  const selectedWorkspace =
-    workspaces.find((item) => item.id === selectedWorkspaceId) ?? workspaces[0];
+  // No selection means "No project": the chat gets its own private scratch folder.
+  const selectedWorkspace = selectedWorkspaceId
+    ? workspaces.find((item) => item.id === selectedWorkspaceId)
+    : undefined;
   useEffect(() => {
     document.querySelector<HTMLTextAreaElement>('[aria-label="Message Ferry"]')?.focus();
   }, []);
   const send = async () => {
     const text = prompt.trim();
     const workspace = selectedWorkspace;
-    if (!text || !workspace) return;
+    if (!text) return;
     try {
+      // Ask about an untrusted folder before creating the chat, so declining leaves nothing behind.
+      if (workspace && !(await ensureWorkspaceTrusted(client, workspace))) return;
       const profileId = activeProfile?.id;
       const session = await client.sessions.create({
-        workspaceId: workspace.id,
+        ...(workspace ? { workspaceId: workspace.id } : {}),
         ...(profileId ? { profileId } : {}),
       });
       if (draftModelRef) await client.models.select(session.id, draftModelRef);
+      if (draftModel?.cliCapabilities && draftCliOptions)
+        await client.sessions.updateCliOptions(session.id, {
+          modelRef: draftModel.ref,
+          options: draftCliOptions,
+        });
+      if (
+        draftEffort &&
+        !draftModel?.cliCapabilities &&
+        draftModel?.reasoningEfforts?.includes(draftEffort)
+      )
+        await client.sessions.setEffort(session.id, draftEffort);
       openTab({ id: session.id, title: session.title });
       warnOAuthUseOnce(`app:${session.id}`, draftModelRef ?? session.modelRef, pushToast);
-      await client.sessions.send(session.id, { text });
-      await cache.invalidateQueries({ queryKey: keys.sessions });
+      await sendMessage(client, session.id, { text });
       setPrompt('');
+      await cache.invalidateQueries({ queryKey: keys.sessions });
       await navigate({ to: '/s/$sessionId', params: { sessionId: session.id } });
     } catch (error) {
+      if (error instanceof SendCancelledError) return;
       pushToast({
         kind: 'error',
         title: 'Chat could not be started',
@@ -275,7 +335,7 @@ export function HomeCanvas() {
       <div className="v2-home-layout">
         <div className="v2-home-greeting">
           <FerryMark size={36} variant="brand" />
-          <h1>{displayName ? `Good morning, ${displayName}.` : 'Good morning.'}</h1>
+          <h1>{displayName ? `${greeting()}, ${displayName}.` : `${greeting()}.`}</h1>
         </div>
         <Composer
           value={prompt}
@@ -294,41 +354,30 @@ export function HomeCanvas() {
               profiles={profiles}
               mode={draftModelRef ? 'manual' : 'auto'}
               modelName={draftModel?.name ?? activeModel}
+              modelRef={draftModelRef}
               onProfileSelect={setDraftProfileId}
+              cliOptions={draftCliOptions}
+              onCliOptionsChange={setDraftCliOptions}
               onModelSelect={(ref) => {
+                setDraftCliOptions(null);
                 setDraftModelRef(ref === 'auto' ? null : ref);
               }}
             />
           }
-          workspaceName={selectedWorkspace?.name ?? 'Choose workspace'}
-          workspaceMenuItems={workspaces.map((workspace) => ({
-            label: workspace.name,
-            onSelect: () => {
-              useUI.getState().setSelectedWorkspace(workspace.id);
-            },
-          }))}
+          effortControl={
+            draftModel?.cliCapabilities ? null : (
+              <EffortChip
+                efforts={draftModel?.reasoningEfforts}
+                value={draftEffort}
+                onChange={setDraftEffort}
+              />
+            )
+          }
+          workspaceControl={
+            <WorkspaceMenu selectedId={selectedWorkspace?.id ?? null} workspaces={workspaces} />
+          }
         />
-        <div className="v2-quick-starts" aria-label="Quick starts">
-          {(
-            [
-              ['Fix a failing test', Bug],
-              ['Explain this repo', BookOpenText],
-              ['Write tests', FlaskConical],
-              ['Plan a feature', ListChecks],
-            ] as const
-          ).map(([label, Icon]) => (
-            <button
-              className="v2-quick-start"
-              key={label}
-              onClick={() => {
-                setPrompt(starters[label] ?? label);
-              }}
-            >
-              <Icon aria-hidden="true" />
-              {label}
-            </button>
-          ))}
-        </div>
+        <HomeStats />
       </div>
     </CanvasPanel>
   );
@@ -368,7 +417,7 @@ export function PartView({
         .map((item) => item.text)
         .join('\n');
       if (!text) return;
-      await client.sessions.send(sessionId, { text, ...(routingMode ? { routingMode } : {}) });
+      await sendMessage(client, sessionId, { text, ...(routingMode ? { routingMode } : {}) });
       await cache.invalidateQueries({ queryKey: keys.session(sessionId) });
     } catch (error) {
       pushToast({
@@ -438,7 +487,7 @@ export function PartView({
         <HandoffMarker
           from={part.from}
           to={part.to}
-          reason={part.reason}
+          reason={handoffReasonLabel(part.reason)}
           briefingTokens={part.briefingTokens}
           explanation={part.explanation}
         />
@@ -502,7 +551,13 @@ export function PartView({
                   : undefined
             }
             waitLabel={paidCapReached ? 'Wait for free capacity' : undefined}
-            onRaiseCap={paidCapReached ? () => void navigate({ to: '/settings' }) : undefined}
+            onRaiseCap={
+              paidCapReached
+                ? () => {
+                    useUI.getState().openSettings('Routing');
+                  }
+                : undefined
+            }
             onStop={paidCapReached ? () => void client.sessions.cancel(sessionId) : undefined}
             onAddProvider={
               !paidCapReached && presentation.allExhausted
@@ -605,12 +660,13 @@ function DelegationRunView({
   onFull: (handle: string) => void;
 }) {
   const client = useFerryClient();
-  const { data: runs = [] } = useQuery({
+  const { data: runs = [], isPending: runsPending } = useQuery({
     queryKey: ['delegation', sessionId],
     queryFn: () => client.delegation.runs(sessionId),
   });
   const run = runs.find((item) => item.id === runId);
-  if (!run) return <div className="text-label text-text-3">Loading delegated work…</div>;
+  if (runsPending) return <SkeletonRows rows={3} />;
+  if (!run) return <p className="muted">This delegated run is no longer available.</p>;
   return (
     <DelegationCard
       lane={run.lane}
@@ -634,11 +690,22 @@ function DelegationRunView({
   );
 }
 
+/** "38s", "2m 05s", "1h 02m" for run durations shown in the message footer. */
+function formatRunDuration(durationMs: number): string {
+  const seconds = Math.max(1, Math.round(durationMs / 1000));
+  if (seconds < 60) return `${String(seconds)}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${String(minutes)}m ${String(seconds % 60).padStart(2, '0')}s`;
+  return `${String(Math.floor(minutes / 60))}h ${String(minutes % 60).padStart(2, '0')}m`;
+}
+
 const TranscriptMessageRow = memo(function TranscriptMessageRow({
   message,
   index,
   top,
   modelName,
+  contextWindow,
+  requestedModelName,
   planSteps,
   timelineEvents,
   sessionId,
@@ -653,6 +720,9 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
   index: number;
   top: number;
   modelName: string;
+  contextWindow: number | undefined;
+  /** Display name of the model the user asked for, when it differs from the one that answered. */
+  requestedModelName?: string;
   planSteps: { label: string; status: 'done' | 'active' | 'pending' }[];
   timelineEvents: AgentEvent[];
   sessionId: SessionId;
@@ -686,7 +756,14 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
       .filter((part) => part.type === 'text')
       .map((part) => part.text)
       .join('') || answerText;
-  const copyMessage = () => void navigator.clipboard.writeText(messageText);
+  const [copied, setCopied] = useState(false);
+  const copyMessage = () =>
+    void navigator.clipboard.writeText(messageText).then(() => {
+      setCopied(true);
+      window.setTimeout(() => {
+        setCopied(false);
+      }, 1500);
+    });
   const retryMessage = async () => {
     try {
       const detail = await client.sessions.get(sessionId);
@@ -696,9 +773,10 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
         .map((part) => part.text)
         .join('\n');
       if (!text) return;
-      await client.sessions.send(sessionId, { text });
+      await sendMessage(client, sessionId, { text });
       await cache.invalidateQueries({ queryKey: keys.session(sessionId) });
     } catch (error) {
+      if (error instanceof SendCancelledError) return;
       useToasts.getState().push({
         kind: 'error',
         title: 'Retry failed',
@@ -730,11 +808,122 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
         </div>
       ) : (
         <AssistantMessage {...(message.agentRole ? { agentRole: message.agentRole } : {})}>
+          {/* Parts render in the order they happened: narration, then a one-line summary of the
+              tool work that followed, then more narration (Claude Code style). */}
+          {groupParts(message.parts).flatMap((part) => {
+            if (part.type === 'text')
+              return [
+                <div className="message-answer" key={part.id}>
+                  <PartView
+                    part={part}
+                    sessionId={sessionId}
+                    canRetry={canRetry}
+                    isStreaming={part.id === streamPartId}
+                    onFull={onFullOutput}
+                    onDiff={() => {
+                      setRightTab('changes');
+                    }}
+                    onReview={openReview}
+                    onCancel={(id) => void client.delegation.cancel(id)}
+                    onPickAnother={onPickModel}
+                  />
+                </div>,
+              ];
+            if (part.type === 'tool_group' || part.type === 'tool_call') {
+              const tools = part.type === 'tool_group' ? part.parts : [part];
+              return [
+                <ActivityRow
+                  key={tools[0]?.id ?? 'activity'}
+                  parts={tools}
+                  renderSteps={() =>
+                    tools.map((tool) => (
+                      <ToolCallBlock
+                        key={tool.id}
+                        {...tool}
+                        grouped
+                        onShowFull={(handle) => {
+                          onFullOutput(handle);
+                        }}
+                        onOpenDiff={() => {
+                          setRightTab('changes');
+                        }}
+                      />
+                    ))
+                  }
+                />,
+              ];
+            }
+            if (part.type === 'handoff_marker')
+              return [
+                <HandoffMarker
+                  key={part.id}
+                  from={shortModel(part.from, [])}
+                  to={shortModel(part.to, [])}
+                  fromRef={part.from}
+                  toRef={part.to}
+                  reason={handoffReasonLabel(part.reason)}
+                  briefingTokens={part.briefingTokens}
+                  explanation={part.explanation}
+                />,
+              ];
+            if (
+              (part.type === 'approval_request' && part.state === 'pending') ||
+              part.type === 'delegation' ||
+              part.type === 'checkpoint' ||
+              part.type === 'error'
+            )
+              return [
+                <div key={part.id}>
+                  <PartView
+                    part={part}
+                    sessionId={sessionId}
+                    canRetry={canRetry}
+                    isStreaming={part.id === streamPartId}
+                    onFull={onFullOutput}
+                    onDiff={() => {
+                      setRightTab('changes');
+                    }}
+                    onReview={openReview}
+                    onCancel={(id) => void client.delegation.cancel(id)}
+                    onPickAnother={onPickModel}
+                  />
+                </div>,
+              ];
+            return [];
+          })}
+          {!hasMessageAnswer && streamingText === null && answerText && (
+            <div className="message-answer">
+              <MarkdownPart content={answerText} />
+            </div>
+          )}
+          {streamingText !== null && !streamingPartIsInMessage && (
+            <div className="message-answer whitespace-pre-wrap break-words">
+              {streamingText}
+              <StreamingCursor />
+            </div>
+          )}
+          {streamingText !== null && streamingPartIsInMessage && <StreamingCursor />}
+          {message.via?.kind === 'gateway' ? (
+            <p className="mt-2 text-meta text-text-3">
+              via Gateway key {message.via.keyName}
+              {modelName ? ` · served ${modelName}` : ''}
+            </p>
+          ) : message.requestedModelRef && message.requestedModelRef !== message.modelRef ? (
+            <p className="mt-2 text-meta text-text-3">
+              Requested {requestedModelName ?? 'Auto'} · served {modelName}
+            </p>
+          ) : null}
+          {message.interrupted ? <InterruptedFooter reason={message.interrupted.reason} /> : null}
           <AgentTimeline
             events={timelineEvents}
+            report={message.runReport}
             modelName={modelName}
+            contextWindow={contextWindow}
             startedAt={message.createdAt}
             isRunning={isRunning}
+            waitingForApproval={message.parts.some(
+              (part) => part.type === 'approval_request' && part.state === 'pending',
+            )}
             runningToolTitle={message.parts.reduce<string | null>(
               (title, part) =>
                 part.type === 'tool_call' && part.status === 'running' ? part.title : title,
@@ -749,26 +938,11 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
                 part.type === 'checkpoint' ||
                 part.type === 'tool_group' ||
                 part.type === 'tool_call' ||
+                part.type === 'handoff_marker' ||
                 part.type === 'error'
               )
                 return [];
               if (timelineHasThinking && part.type === 'reasoning') return [];
-              if (part.type === 'handoff_marker') {
-                const from = shortModel(part.from, []);
-                const to = shortModel(part.to, []);
-                return [
-                  <HandoffMarker
-                    key={part.id}
-                    from={from}
-                    to={to}
-                    fromRef={part.from}
-                    toRef={part.to}
-                    reason={part.reason}
-                    briefingTokens={part.briefingTokens}
-                    explanation={part.explanation}
-                  />,
-                ];
-              }
               if (part.type === 'approval_request') {
                 const label = `${part.state === 'denied' ? 'Denied' : 'Allowed'}: ${part.detail}`;
                 return [
@@ -796,87 +970,43 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
                 }
               : {})}
           />
-          {groupParts(message.parts).flatMap((part) => {
-            if (
-              (part.type !== 'approval_request' || part.state !== 'pending') &&
-              part.type !== 'delegation' &&
-              part.type !== 'checkpoint' &&
-              part.type !== 'tool_call' &&
-              part.type !== 'error' &&
-              part.type !== 'tool_group'
-            )
-              return [];
-            if (part.type === 'tool_group')
-              return [
-                <ToolStepGroup
-                  key={part.parts[0]?.id ?? 'tool-group'}
-                  parts={part.parts}
-                  onShowFull={onFullOutput}
-                  onOpenDiff={() => {
-                    setRightTab('changes');
-                  }}
-                />,
-              ];
-            return [
-              <div key={part.id}>
-                <PartView
-                  part={part}
-                  sessionId={sessionId}
-                  canRetry={canRetry}
-                  isStreaming={part.id === streamPartId}
-                  onFull={onFullOutput}
-                  onDiff={() => {
-                    setRightTab('changes');
-                  }}
-                  onReview={openReview}
-                  onCancel={(id) => void client.delegation.cancel(id)}
-                  onPickAnother={onPickModel}
-                />
-              </div>,
-            ];
-          })}
-          {groupParts(message.parts).flatMap((part) => {
-            if (part.type !== 'text') return [];
-            return [
-              <div className="message-answer" key={part.id}>
-                <PartView
-                  part={part}
-                  sessionId={sessionId}
-                  canRetry={canRetry}
-                  isStreaming={part.id === streamPartId}
-                  onFull={onFullOutput}
-                  onDiff={() => {
-                    setRightTab('changes');
-                  }}
-                  onReview={openReview}
-                  onCancel={(id) => void client.delegation.cancel(id)}
-                  onPickAnother={onPickModel}
-                />
-              </div>,
-            ];
-          })}
-          {!hasMessageAnswer && streamingText === null && answerText && (
-            <div className="message-answer">
-              <MarkdownPart content={answerText} />
-            </div>
-          )}
-          {streamingText !== null && !streamingPartIsInMessage && (
-            <div className="message-answer whitespace-pre-wrap break-words">
-              {streamingText}
-              <StreamingCursor />
-            </div>
-          )}
-          {streamingText !== null && streamingPartIsInMessage && <StreamingCursor />}
         </AssistantMessage>
       )}
-      <div className="v2-message-actions">
-        <button aria-label="Copy message" onClick={copyMessage} type="button">
-          Copy
+      <div className={`v2-message-actions${message.role === 'user' ? ' is-user' : ''}`}>
+        <button
+          aria-label={copied ? 'Copied' : 'Copy message'}
+          className="v2-message-copy"
+          onClick={copyMessage}
+          title={copied ? 'Copied' : 'Copy'}
+          type="button"
+        >
+          {copied ? (
+            <Check aria-hidden="true" size={14} strokeWidth={1.75} />
+          ) : (
+            <Copy aria-hidden="true" size={14} strokeWidth={1.75} />
+          )}
         </button>
         {message.role === 'assistant' && canRetry && (
           <button aria-label="Retry response" onClick={() => void retryMessage()} type="button">
             Retry
           </button>
+        )}
+        {message.role === 'assistant' && (
+          <span className="v2-message-meta">
+            {[
+              modelName,
+              message.runReport
+                ? `${String(message.runReport.steps)} ${message.runReport.steps === 1 ? 'step' : 'steps'}`
+                : null,
+              message.runReport ? formatRunDuration(message.runReport.durationMs) : null,
+              new Date(message.createdAt).toLocaleTimeString([], {
+                hour: 'numeric',
+                minute: '2-digit',
+              }),
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </span>
         )}
       </div>
     </div>
@@ -895,7 +1025,7 @@ export function SessionCanvas() {
   const consumeComposerFocus = useCallback(() => {
     useUI.getState().consumeComposerFocus();
   }, []);
-  const { data, isLoading, isError } = useSessionDetail(sessionId);
+  const { data, isLoading, isError, error, refetch } = useSessionDetail(sessionId);
   const { data: workspaces = [] } = useWorkspaces();
   const { data: models = [] } = useQuery({
     queryKey: ['models'],
@@ -907,11 +1037,13 @@ export function SessionCanvas() {
   });
   const { data: profiles = [] } = useProfiles();
   const [prompt, setPrompt] = useState('');
+  useComposerInsert(setPrompt);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const openModelPicker = useCallback(() => {
     setModelPickerOpen(true);
   }, []);
   const [fullOutput, setFullOutput] = useState<string | null>(null);
+  const [retryInterruptedPrompt, setRetryInterruptedPrompt] = useState<string | null>(null);
   const [streamingPartId, setStreamingPartId] = useState<string | null>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const pinnedToBottom = useRef(true);
@@ -1081,7 +1213,8 @@ export function SessionCanvas() {
             if (cancelled) return;
             const tailDelta =
               tail.getBoundingClientRect().bottom - element.getBoundingClientRect().bottom;
-            if (Math.abs(tailDelta) <= 2) {
+            // A short transcript cannot scroll its tail down to the bottom edge; that is settled too.
+            if (Math.abs(tailDelta) <= 2 || (tailDelta < 0 && element.scrollTop <= 0)) {
               stableFrames += 1;
               if (stableFrames >= 3) {
                 pinnedToBottom.current = true;
@@ -1187,7 +1320,20 @@ export function SessionCanvas() {
   const running =
     data?.session.status === 'running' || data?.session.status === 'awaiting_approval';
   const currentModel = shortModel(data?.session.modelRef, models);
-  const workspace = workspaces.find((item) => item.id === data?.session.workspaceId);
+  const pinnedUnavailable = Boolean(
+    data?.session.pinnedModelRef &&
+    data.session.modelRef &&
+    data.session.pinnedModelRef !== data.session.modelRef &&
+    messages.some((message) =>
+      message.parts.some(
+        (part) =>
+          part.type === 'handoff_marker' &&
+          part.from === data.session.pinnedModelRef &&
+          part.to === data.session.modelRef &&
+          part.reason !== 'manual',
+      ),
+    ),
+  );
   const activateProfile = async (profileId: (typeof profiles)[number]['id']) => {
     await client.profiles.activate(profileId, sessionId);
     await cache.invalidateQueries({ queryKey: keys.session(sessionId) });
@@ -1218,9 +1364,7 @@ export function SessionCanvas() {
         if (Math.abs(tailDelta) > 2) {
           element.scrollTop += tailDelta;
           requestAnimationFrame(() => {
-            const finalDelta =
-              last.getBoundingClientRect().bottom - element.getBoundingClientRect().bottom;
-            if (Math.abs(finalDelta) <= 2) {
+            if (isLatestVisible(readTailGeometry(element, last))) {
               pinnedToBottom.current = true;
               setNewOutputCount(0);
               setAtBottom(true);
@@ -1244,23 +1388,8 @@ export function SessionCanvas() {
         pushToast({ kind: 'error', title: 'Resume failed', body: message });
         return;
       }
-      if (
-        !window.confirm(
-          message +
-            '\n\nRetry this interrupted tool? It may have completed before the core stopped.',
-        )
-      )
-        return;
-      try {
-        await client.sessions.resume(sessionId, { retryInterruptedTool: true });
-      } catch (retryError) {
-        pushToast({
-          kind: 'error',
-          title: 'Resume failed',
-          body: retryError instanceof Error ? retryError.message : message,
-        });
-        return;
-      }
+      setRetryInterruptedPrompt(message);
+      return;
     }
     await cache.invalidateQueries({ queryKey: keys.session(sessionId) });
     await cache.invalidateQueries({ queryKey: keys.sessions });
@@ -1280,9 +1409,10 @@ export function SessionCanvas() {
     }
     warnOAuthUseOnce(`app:${sessionId}`, data.session.modelRef, pushToast);
     try {
-      await client.sessions.send(sessionId, { text });
+      await sendMessage(client, sessionId, { text });
       setPrompt('');
     } catch (error) {
+      if (error instanceof SendCancelledError) return;
       pushToast({
         kind: 'error',
         title: 'Message could not be sent',
@@ -1304,13 +1434,22 @@ export function SessionCanvas() {
     [data?.taskRecord.plan],
   );
   if (isError || (!isLoading && !data)) {
+    const missing = !error || (error instanceof RpcError && error.kind === 'not_found');
     return (
       <section className="canvas session-canvas" data-audit-overflow="intentional">
-        <EmptyState
-          title="This session is no longer available"
-          action="Back to Home"
-          onAction={() => void navigate({ to: '/' })}
-        />
+        {missing ? (
+          <EmptyState
+            title="This session is no longer available"
+            action="Back to Home"
+            onAction={() => void navigate({ to: '/' })}
+          />
+        ) : (
+          <ErrorState
+            title="This chat couldn’t load."
+            action="Retry"
+            onAction={() => void refetch()}
+          />
+        )}
       </section>
     );
   }
@@ -1323,6 +1462,17 @@ export function SessionCanvas() {
       onSend={() => void send()}
       onStop={() => void client.sessions.cancel(sessionId)}
       running={running}
+      banner={
+        // While working, the status line in the transcript and the Stop button say enough;
+        // the banner only covers the short gap before the first step starts.
+        data?.session.status === 'running' && data.session.runPhase === 'preparing'
+          ? {
+              text: 'Preparing… Ferry is getting this chat ready.',
+              actionLabel: 'Stop',
+              onAction: () => void client.sessions.cancel(sessionId),
+            }
+          : null
+      }
       profileName={
         profiles.find((profile) => profile.id === data?.session.profileId)?.name ?? 'Best Available'
       }
@@ -1335,6 +1485,9 @@ export function SessionCanvas() {
           }
           mode={data?.session.pinnedModelRef ? 'manual' : 'auto'}
           modelName={currentModel}
+          modelRef={data?.session.pinnedModelRef ?? null}
+          servedModelRef={data?.session.modelRef ?? null}
+          pinnedUnavailable={pinnedUnavailable}
           open={modelPickerOpen}
           onOpenChange={setModelPickerOpen}
           profiles={profiles}
@@ -1344,11 +1497,41 @@ export function SessionCanvas() {
           }}
         />
       }
-      {...(workspace?.name ? { workspaceName: workspace.name } : {})}
-      onWorkspaceClick={() => {
-        if (workspace) localStorage.setItem('ferry.libraryWorkspace', workspace.id);
-        void navigate({ to: '/library' });
-      }}
+      effortControl={
+        models.find((model) => model.ref === data?.session.pinnedModelRef)
+          ?.cliCapabilities ? null : (
+          <EffortChip
+            efforts={
+              models.find((model) => model.ref === data?.session.pinnedModelRef)?.reasoningEfforts
+            }
+            value={data?.session.effort}
+            onChange={(effort) => {
+              void client.sessions
+                .setEffort(sessionId, effort)
+                .then((session) => {
+                  const key = keys.session(sessionId);
+                  const current = cache.getQueryData<SessionDetail>(key);
+                  if (current) cache.setQueryData(key, { ...current, session });
+                })
+                .catch((error: unknown) => {
+                  pushToast({
+                    kind: 'error',
+                    title: 'Effort could not be changed',
+                    body: error instanceof Error ? error.message : String(error),
+                  });
+                });
+            }}
+          />
+        )
+      }
+      workspaceControl={
+        <WorkspaceMenu
+          lockedToSession
+          sessionId={sessionId}
+          selectedId={data?.session.workspaceId ?? null}
+          workspaces={workspaces}
+        />
+      }
       profileMenuItems={[
         ...profiles
           .filter((profile) => profile.pinned)
@@ -1360,125 +1543,165 @@ export function SessionCanvas() {
         {
           label: 'Manage profiles…',
           onSelect: () => {
-            useUI.getState().setSettingsSection('Profiles');
-            void navigate({ to: '/settings' });
+            useUI.getState().openSettings('Profiles');
           },
         },
       ]}
     />
   );
   return (
-    <CanvasPanel
-      overflowContained
-      className={`session-canvas v2-session-canvas ${density === 'compact' ? 'density-compact' : ''}`}
-    >
-      <div
-        className={`transcript-viewport ${messages.length === 0 ? 'is-empty' : ''}`}
-        data-at-bottom={atBottom}
-        data-new-output-count={newOutputCount}
-        data-session-status={data?.session.status ?? 'loading'}
-        ref={viewport}
-        style={{ visibility: initialTailReady ? 'visible' : 'hidden' }}
-        onWheel={(event) => {
-          if (event.deltaY < 0) {
-            pinnedToBottom.current = false;
-            setAtBottom(false);
-            streamAnchor.current = captureTranscriptAnchor(viewport.current);
-          }
-        }}
-        onKeyDown={(event) => {
-          if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) {
-            pinnedToBottom.current = false;
-            setAtBottom(false);
-          }
-        }}
-        onScroll={(event) => {
-          const element = event.currentTarget;
-          const tail = element.querySelector<HTMLElement>(
-            `.transcript-message[data-index="${String(messages.length - 1)}"]`,
-          );
-          const bottom = Boolean(
-            tail &&
-            Math.abs(
-              tail.getBoundingClientRect().bottom - element.getBoundingClientRect().bottom,
-            ) <= 2,
-          );
-          if (bottom) {
-            pinnedToBottom.current = true;
-            setNewOutputCount(0);
-            setAtBottom(true);
-          } else if (!pinnedToBottom.current) {
-            streamAnchor.current = captureTranscriptAnchor(element);
-            setAtBottom(false);
-          }
-        }}
+    <>
+      <CanvasPanel
+        overflowContained
+        className={`session-canvas v2-session-canvas ${density === 'compact' ? 'density-compact' : ''}`}
       >
-        {messages.length === 0 && (
-          <div className="session-empty">
-            <div className="session-empty-greeting">
-              <FerryMark size={32} variant="brand" />
-              <span>What would you like to work on?</span>
-            </div>
+        <div
+          className={`transcript-viewport ${messages.length === 0 ? 'is-empty' : ''}`}
+          data-at-bottom={atBottom}
+          data-new-output-count={newOutputCount}
+          data-session-status={data?.session.status ?? 'loading'}
+          ref={viewport}
+          style={{ visibility: isLoading || initialTailReady ? 'visible' : 'hidden' }}
+          onWheel={(event) => {
+            // Unpin only; the scroll handler decides whether the latest message left the view.
+            if (event.deltaY < 0 && canScroll(event.currentTarget)) {
+              pinnedToBottom.current = false;
+              streamAnchor.current = captureTranscriptAnchor(viewport.current);
+            }
+          }}
+          onKeyDown={(event) => {
+            if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) && canScroll(event.currentTarget))
+              pinnedToBottom.current = false;
+          }}
+          onScroll={(event) => {
+            const element = event.currentTarget;
+            const tail = element.querySelector<HTMLElement>(
+              `.transcript-message[data-index="${String(messages.length - 1)}"]`,
+            );
+            const bottom =
+              messages.length === 0 || isLatestVisible(readTailGeometry(element, tail));
+            if (bottom) {
+              pinnedToBottom.current = true;
+              setNewOutputCount(0);
+              setAtBottom(true);
+            } else if (!pinnedToBottom.current) {
+              streamAnchor.current = captureTranscriptAnchor(element);
+              setAtBottom(false);
+            }
+          }}
+        >
+          {isLoading ? (
+            <SkeletonRows rows={6} />
+          ) : (
+            messages.length === 0 && (
+              <div className="session-empty">
+                <div className="session-empty-greeting">
+                  <FerryMark size={32} variant="brand" />
+                  <span>What would you like to work on?</span>
+                </div>
+                {renderComposer()}
+              </div>
+            )
+          )}
+          <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
+            {virtualizer.getVirtualItems().map((item) => {
+              const message = messages[item.index];
+              if (!message) return null;
+              const streamPartId = message.id === streamingMessageId ? streamingPartId : null;
+              return (
+                <TranscriptMessageRow
+                  key={message.id}
+                  message={message}
+                  index={item.index}
+                  top={item.start}
+                  modelName={shortModel(message.modelRef, models)}
+                  contextWindow={
+                    models.find((model) => model.ref === message.modelRef)?.contextWindow
+                  }
+                  {...(message.requestedModelRef && message.requestedModelRef !== 'auto'
+                    ? { requestedModelName: shortModel(message.requestedModelRef, models) }
+                    : {})}
+                  planSteps={planSteps}
+                  timelineEvents={timelineByMessage.get(item.index) ?? []}
+                  sessionId={sessionId}
+                  canRetry={data?.session.status === 'error'}
+                  streamPartId={streamPartId}
+                  isRunning={running && message.id === streamingMessageId}
+                  onFullOutput={setFullOutput}
+                  onPickModel={openModelPicker}
+                  measureElement={virtualizer.measureElement}
+                />
+              );
+            })}
+          </div>
+        </div>
+        {data?.session.status === 'interrupted' && (
+          <div className="session-resume-banner" role="status">
+            <span>
+              Session stopped before the task finished. Durable steps and tool results are saved.
+            </span>
+            <button type="button" onClick={() => void resumeInterrupted()}>
+              Resume
+            </button>
+          </div>
+        )}
+        {messages.length > 0 && (
+          <div className="v2-composer-dock">
+            {!atBottom && initialTailReady && (
+              <button
+                aria-label={`Jump to latest${newOutputCount > 0 ? `, ${String(newOutputCount)} new` : ''}`}
+                className={`jump-latest${newOutputCount > 0 ? ' has-new' : ''}`}
+                onClick={jumpToLatest}
+                title="Jump to latest"
+                type="button"
+              >
+                <ArrowDown aria-hidden="true" size={16} strokeWidth={1.75} />
+              </button>
+            )}
+            <ContextStrip
+              workspace={workspaces.find((item) => item.id === data?.session.workspaceId)}
+              messages={messages}
+            />
             {renderComposer()}
           </div>
         )}
-        <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
-          {virtualizer.getVirtualItems().map((item) => {
-            const message = messages[item.index];
-            if (!message) return null;
-            const streamPartId = message.id === streamingMessageId ? streamingPartId : null;
-            return (
-              <TranscriptMessageRow
-                key={message.id}
-                message={message}
-                index={item.index}
-                top={item.start}
-                modelName={shortModel(message.modelRef, models)}
-                planSteps={planSteps}
-                timelineEvents={timelineByMessage.get(item.index) ?? []}
-                sessionId={sessionId}
-                canRetry={data?.session.status === 'error'}
-                streamPartId={streamPartId}
-                isRunning={running && message.id === streamingMessageId}
-                onFullOutput={setFullOutput}
-                onPickModel={openModelPicker}
-                measureElement={virtualizer.measureElement}
-              />
-            );
-          })}
-        </div>
-      </div>
-      {!atBottom && initialTailReady && (
-        <button
-          aria-label={`Jump to latest${newOutputCount > 0 ? `, ${String(newOutputCount)} new` : ''}`}
-          className="jump-latest"
-          onClick={jumpToLatest}
-        >
-          Jump to latest{newOutputCount > 0 ? ` · ${String(newOutputCount)} new` : ''}
-        </button>
-      )}
-      {data?.session.status === 'interrupted' && (
-        <div className="session-resume-banner" role="status">
-          <span>
-            Session stopped before the task finished. Durable steps and tool results are saved.
-          </span>
-          <button type="button" onClick={() => void resumeInterrupted()}>
-            Resume
-          </button>
-        </div>
-      )}
-      {messages.length > 0 && renderComposer()}
-      {fullOutput !== null && data?.session && (
-        <FullOutputDialog
-          client={client}
-          sessionId={data.session.id}
-          handle={fullOutput}
-          onClose={() => {
-            setFullOutput(null);
-          }}
-        />
-      )}
-    </CanvasPanel>
+        {fullOutput !== null && data?.session && (
+          <FullOutputDialog
+            client={client}
+            sessionId={data.session.id}
+            handle={fullOutput}
+            onClose={() => {
+              setFullOutput(null);
+            }}
+          />
+        )}
+      </CanvasPanel>
+      <ConfirmDialog
+        open={retryInterruptedPrompt !== null}
+        onOpenChange={(open) => {
+          if (!open) setRetryInterruptedPrompt(null);
+        }}
+        title="Retry interrupted tool?"
+        description="It may have completed before Ferry stopped."
+        confirmLabel="Retry tool"
+        onConfirm={() => {
+          setRetryInterruptedPrompt(null);
+          void client.sessions
+            .resume(sessionId, { retryInterruptedTool: true })
+            .then(async () => {
+              await cache.invalidateQueries({ queryKey: keys.session(sessionId) });
+              await cache.invalidateQueries({ queryKey: keys.sessions });
+            })
+            .catch((error: unknown) => {
+              pushToast({
+                kind: 'error',
+                title: 'Resume failed',
+                body: error instanceof Error ? error.message : 'Unable to resume this session.',
+              });
+            });
+        }}
+      />
+    </>
   );
 }
 

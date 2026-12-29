@@ -1,7 +1,17 @@
 import { useEffect, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import type { MessageId, MessagePart, PartId, SessionDetail, SessionId } from '@ferry/shared';
+import type {
+  CliConnection,
+  MessageId,
+  MessagePart,
+  PartId,
+  ProviderHealthSnapshot,
+  Session,
+  SessionDetail,
+  SessionId,
+} from '@ferry/shared';
 import { keys } from './queries';
+import { chatNotificationFor } from './notifications';
 import { useFerryClient } from './client';
 import { useToasts } from '../state/toasts';
 import { useUI } from '../state/ui';
@@ -28,6 +38,8 @@ export function useFerryEvents(): void {
   const pushToast = useToasts((state) => state.push);
   const flushPendingDeltas = useRef<() => void>(() => undefined);
   useEffect(() => {
+    const notifiedPauses = new Set<string>();
+    const lastStatus = new Map<string, Session['status']>();
     const pendingParts = new Map<string, Map<PartId, MessagePart>>();
     const pendingKey = (sessionId: SessionId, messageId: MessageId) => `${sessionId}:${messageId}`;
     const takePendingParts = (sessionId: SessionId, messageId: MessageId) => {
@@ -37,12 +49,63 @@ export function useFerryEvents(): void {
       return parts ? [...parts.values()] : [];
     };
     const off = [
+      client.on('cliConnections.updated', (connection) => {
+        const previous = cache.getQueryData<CliConnection[]>(['cli-connections']);
+        const old = previous?.find((item) => item.id === connection.id);
+        if (previous)
+          cache.setQueryData(
+            ['cli-connections'],
+            previous.some((item) => item.id === connection.id)
+              ? previous.map((item) => (item.id === connection.id ? connection : item))
+              : [...previous, connection],
+          );
+        const eligibilityChanged =
+          old?.account.key !== connection.account.key ||
+          old.verify.state !== connection.verify.state ||
+          old.surfaces.native !== connection.surfaces.native ||
+          old.surfaces.gateway !== connection.surfaces.gateway ||
+          JSON.stringify(old.models) !== JSON.stringify(connection.models);
+        if (eligibilityChanged) {
+          for (const key of ['models', 'providers', 'model-candidates', 'gateway-activity'])
+            void cache.invalidateQueries({ queryKey: [key] });
+        }
+      }),
+      client.on('approvals.pending.updated', (pending) =>
+        cache.setQueryData(['pending-approvals'], pending),
+      ),
       client.on('quota.updated', (capacity) => cache.setQueryData(keys.capacity, capacity)),
+      client.on('quota.limits.updated', (limits) => cache.setQueryData(keys.limits, limits)),
+      client.on('providers.health.updated', (snapshot) =>
+        cache.setQueryData<ProviderHealthSnapshot[]>(keys.health, (current) =>
+          current?.some((item) => item.providerId === snapshot.providerId)
+            ? current.map((item) => (item.providerId === snapshot.providerId ? snapshot : item))
+            : [...(current ?? []), snapshot],
+        ),
+      ),
       client.on('session.updated', (session) => {
-        void cache.invalidateQueries({ queryKey: keys.sessions });
+        const previous = lastStatus.get(session.id);
+        lastStatus.set(session.id, session.status);
+        const notification = chatNotificationFor(previous, session);
+        if (notification) void window.ferryHost?.notify(notification).catch(() => undefined);
+        // Patch the sidebar row in place (every sessions query, keyed by its search text);
+        // refetch only when no list has this chat yet.
+        const known = cache
+          .getQueriesData<Session[]>({ queryKey: keys.sessions })
+          .some(([, rows]) => rows?.some((row) => row.id === session.id));
+        if (known)
+          cache.setQueriesData<Session[]>({ queryKey: keys.sessions }, (current) =>
+            current?.map((row) => (row.id === session.id ? session : row)),
+          );
+        else void cache.invalidateQueries({ queryKey: keys.sessions });
         const key = keys.session(session.id);
         const current = cache.getQueryData<SessionDetail>(key);
         if (current) cache.setQueryData(key, { ...current, session });
+      }),
+      client.on('session.removed', ({ id }) => {
+        // Empty chats are cleaned up by the engine; drop them from the sidebar and open tabs.
+        cache.removeQueries({ queryKey: keys.session(id) });
+        void cache.invalidateQueries({ queryKey: keys.sessions });
+        if (useUI.getState().tabs.some((tab) => tab.id === id)) useUI.getState().closeTab(id);
       }),
       client.on('agent.event', ({ sessionId, event }) => {
         const key = keys.session(sessionId);
@@ -229,7 +292,23 @@ export function useFerryEvents(): void {
         if (current) cache.setQueryData(key, { ...current, taskRecord: task });
         else void cache.invalidateQueries({ queryKey: key });
       }),
-      client.on('provider.updated', () => {
+      client.on('provider.updated', (provider) => {
+        void cache.invalidateQueries({ queryKey: ['provider-failures'] });
+        if (
+          provider.pausedReason &&
+          !notifiedPauses.has(`${provider.id}:${provider.pausedReason.at}`)
+        ) {
+          notifiedPauses.add(`${provider.id}:${provider.pausedReason.at}`);
+          void window.ferryHost
+            ?.notify({
+              kind: 'error',
+              sessionId: 'providers',
+              route: '/models/health',
+              title: `${provider.name} paused after ${String(provider.pausedReason.failedRequests)} failed requests`,
+              body: provider.pausedReason.lastError,
+            })
+            .catch(() => undefined);
+        }
         void cache.invalidateQueries({ queryKey: ['providers'] });
         void cache.invalidateQueries({ queryKey: ['models'] });
         void cache.invalidateQueries({ queryKey: ['model-candidates'] });

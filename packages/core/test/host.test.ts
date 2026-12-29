@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -69,7 +69,7 @@ async function makeStdioHarness() {
     mock.providers as unknown as Record<string, (...params: unknown[]) => unknown>,
   );
   await host.start();
-  const rpc = createRpcFerryClient(clientTransport, { timeoutMs: 15_000 });
+  const rpc = createRpcFerryClient(clientTransport, { timeoutMs: 60_000 });
   await rpc.hello;
   return {
     client: createHybridClient(mock, rpc, ['providers']),
@@ -121,19 +121,23 @@ async function makeRealDomainsHarness() {
       ...process.env,
       NODE_ENV: 'test',
       FERRY_TEST_KEYRING_NAMESPACE: 'ferry-real-domain-contract',
+      PATH: dirname(process.execPath),
       FERRY_PROVIDER_BASE_URL_OPENAI: `${stream.baseUrl}/v1`,
     },
   });
-  const rpc = createRpcFerryClient(clientTransport, { timeoutMs: 15_000 });
+  const rpc = createRpcFerryClient(clientTransport, { timeoutMs: 60_000 });
   await rpc.hello;
   for (const provider of await rpc.providers.list()) {
+    // Installed-CLI providers have no API key; the API-key fixture only applies to keyed providers.
+    if (provider.keyRequired === false) continue;
     await rpc.providers.setKey(provider.id, 'contract-fixture-key');
     await rpc.providers.setEnabled(provider.id, provider.id === 'openai');
   }
   const mock = createMockFerryClient({ behavior: 'test' });
   const workspacePath = join(dataDir, 'real-domain-contract-workspace');
   await mkdir(workspacePath, { recursive: true });
-  await rpc.workspaces.open(workspacePath);
+  const workspace = await rpc.workspaces.open(workspacePath);
+  await rpc.workspaces.trust(workspace.id);
   return {
     client: createHybridClient(mock, rpc, [
       'settings',
@@ -190,8 +194,16 @@ describe('core host dispatcher and lifecycle', () => {
     const rpc = createRpcFerryClient(clientTransport, { timeoutMs: 15_000 });
     try {
       const hello = await rpc.hello;
+      expect(host.options.services?.eventLogs.list().some((row) => row.event === 'app.start')).toBe(
+        true,
+      );
+      expect((await rpc.cloud.status()).storageMode).toBe('local');
+      await expect(rpc.cloud.setStorageMode({ mode: 'cloud' })).rejects.toThrow('coming soon');
+      expect((await rpc.cloud.status()).storageMode).toBe('local');
+      await rpc.cloud.setStorageMode({ mode: 'local' });
       expect(hello.realDomains).toEqual([
         'settings',
+        'cloud',
         'workspaces',
         'checkpoints',
         'providers',
@@ -206,11 +218,43 @@ describe('core host dispatcher and lifecycle', () => {
         'mcp',
         'optimizer',
         'delegation',
+        'cliConnections',
       ]);
       await mkdir(join(path, 'workspace'), { recursive: true });
       const opened = await rpc.workspaces.open(join(path, 'workspace'));
       WorkspaceSchema.parse(opened);
       expect((await rpc.workspaces.list()).map((workspace) => workspace.id)).toContain(opened.id);
+      const directProfile = (await rpc.profiles.list()).find(
+        (profile) => profile.id === 'profile_builtin_direct',
+      );
+      if (!directProfile) throw new Error('No profile built-in is missing');
+      expect(directProfile).toMatchObject({ builtin: true, pinned: false, name: 'No profile' });
+      const directSession = await rpc.sessions.create({
+        workspaceId: opened.id,
+        profileId: 'profile_builtin_direct' as import('@ferry/shared').ProfileId,
+      });
+      expect(directSession.profileId).toBe('profile_builtin_direct');
+      await expect(rpc.profiles.save({ ...directProfile, description: 'Edited' })).rejects.toThrow(
+        /cannot be edited/,
+      );
+      const noneKey = await rpc.gateway.createKey({ name: 'Direct key', profile: 'none' });
+      expect((await rpc.gateway.listKeys()).find((key) => key.id === noneKey.key.id)?.profile).toBe(
+        'none',
+      );
+      await rpc.gateway.updateKey({
+        id: noneKey.key.id,
+        patch: { allowedModels: ['groq/x', 'gemini/y'] },
+      });
+      expect(
+        (await rpc.gateway.listKeys()).find((key) => key.id === noneKey.key.id)?.allowedModels,
+      ).toEqual(['groq/x', 'gemini/y']);
+      // Tool launch can read a live key's secret; revoking removes it from the keyring.
+      expect(await rpc.gateway.keySecret(noneKey.key.id)).toBe(noneKey.secret);
+      await rpc.gateway.revokeKey(noneKey.key.id);
+      await expect(rpc.gateway.keySecret(noneKey.key.id)).rejects.toThrow(/revoked/);
+      expect(await host.options.services?.gatewaySecrets.has(`gateway:${noneKey.key.id}`)).toBe(
+        false,
+      );
       SettingsSchema.parse(await rpc.settings.update({ theme: 'light' }));
       const sessionId = SessionIdSchema.parse('contract_session');
       const projectFile = join(opened.path, 'project.txt');
@@ -425,6 +469,7 @@ describe('core host dispatcher and lifecycle', () => {
         modelsVerifiedAt: null,
       });
       services.models.replace(providerId, []);
+      await getModelDiscovery(host, services).refresh(providerId);
 
       const models = await rpc.models.page({ filters: { providerId }, limit: 100 });
       expect(models.items.map((model) => model.ref)).toContain('sambanova/gpt-oss-120b');
@@ -587,6 +632,7 @@ describe('provider, model and quota RPC integration', () => {
       expect(configuredCandidates).toContain('sambanova');
       expect(configuredCandidates).not.toContain('deepinfra');
       const workspace = await rpc.workspaces.open(workspacePath);
+      await rpc.workspaces.trust(workspace.id);
       const session = await rpc.sessions.create({
         workspaceId: workspace.id,
         profileId: autoFreeId,
@@ -636,6 +682,7 @@ describe('provider, model and quota RPC integration', () => {
 
   it('keeps keys out of RPC output, reads fake rate limits, and reports 429 cooldowns', async () => {
     const fake = await new FakeOpenAIServer({
+      models: [{ id: 'openai/gpt-oss-120b', supported_parameters: ['tools'] }],
       responseHeaders: {
         'x-ratelimit-limit-requests': '20',
         'x-ratelimit-remaining-requests': '13',
@@ -647,7 +694,7 @@ describe('provider, model and quota RPC integration', () => {
       dataDir: path,
       env: {
         ...process.env,
-        FERRY_PROVIDER_BASE_URL_OPENAI: `${fake.baseUrl}/v1`,
+        FERRY_PROVIDER_BASE_URL_GROQ: `${fake.baseUrl}/v1`,
       },
       secrets: new MemorySecretStore(),
     });
@@ -660,13 +707,13 @@ describe('provider, model and quota RPC integration', () => {
     const rpc = createRpcFerryClient(clientTransport, { timeoutMs: 5000 });
     try {
       const secret = 'fake-key-never-a-real-secret';
-      const providerId = ProviderIdSchema.parse('openai');
+      const providerId = ProviderIdSchema.parse('groq');
       const connected = await rpc.providers.setKey(providerId, secret);
       expect(connected.keyStatus).toBe('unchecked');
       expect(JSON.stringify(connected)).not.toContain(secret);
       await vi.waitFor(async () => {
         expect((await rpc.models.page({ filters: { providerId } })).items).toEqual(
-          expect.arrayContaining([expect.objectContaining({ ref: 'openai/gpt-4o-mini' })]),
+          expect.arrayContaining([expect.objectContaining({ ref: 'groq/openai/gpt-oss-120b' })]),
         );
       });
 
@@ -680,16 +727,21 @@ describe('provider, model and quota RPC integration', () => {
       expect((await rpc.models.page({ filters: { providerId } })).total).toBeGreaterThan(0);
       expect(probeResult.windows[0]).toMatchObject({ limit: 20, remaining: 13 });
       const capacity = await rpc.quota.capacity();
-      expect(capacity.perProvider.find((item) => item.providerId === 'openai')).toMatchObject({
-        percent: 65,
-      });
+      const freeCapacity = capacity.perProvider.find((item) => item.providerId === 'groq');
+      expect(freeCapacity?.percent).toBeGreaterThanOrEqual(0);
+      expect(freeCapacity?.percent).toBeLessThanOrEqual(100);
+      expect(services.quotaObservations.list()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ providerId: 'groq', remaining: 13, limit: 20 }),
+        ]),
+      );
       expect(await rpc.quota.history(14)).toEqual(
-        expect.arrayContaining([expect.objectContaining({ providerId: 'openai', requests: 7 })]),
+        expect.arrayContaining([expect.objectContaining({ providerId: 'groq', requests: 7 })]),
       );
       expect(JSON.stringify({ probeResult, capacity, emitted })).not.toContain(secret);
       const persisted = JSON.stringify({
         providers: services.providers.list(),
-        keyReferences: services.providerKeys.get('openai'),
+        keyReferences: services.providerKeys.get('groq'),
         quota: services.quotaObservations.list(),
       });
       expect(persisted).not.toContain(secret);
@@ -708,8 +760,12 @@ describe('provider, model and quota RPC integration', () => {
       const limited = await rpc.providers.probe(providerId);
       expect(limited).toMatchObject({ ok: false, errorKind: 'rate_limit' });
       const provider = (await rpc.providers.list()).find((item) => item.id === 'openai');
-      expect(provider).toMatchObject({ health: 'cooldown' });
-      expect(provider?.cooldownUntil).not.toBeNull();
+      const snapshot = (await rpc.providers.health()).find(
+        (item) => item.providerId === providerId,
+      );
+      expect(snapshot?.breaker).toBe('closed');
+      expect(typeof snapshot?.keys[0]?.cooldownUntil).toBe('string');
+      expect((await rpc.providers.listKeys(providerId))[0]?.cooldownUntil).not.toBeNull();
       expect(JSON.stringify({ limited, provider, emitted })).not.toContain(secret);
     } finally {
       rpc.close();

@@ -15,6 +15,31 @@ const model = (
 });
 
 describe('isModelFreeForPlan', () => {
+  it('covers sourced Zen promotions without treating paid Zen models as free', () => {
+    const zen = {
+      id: ProviderIdSchema.parse('opencode'),
+      tag: 'promo' as const,
+      freePlan: {
+        sourceUrl: 'https://opencode.ai/docs/zen/',
+        models: ['*-free', 'big-pickle'],
+        excludedModels: ['muse-*-free', 'jev-*-free'],
+      },
+    };
+    const entry = (id: string) =>
+      model('opencode', {
+        ref: `opencode/${id}` as ModelInfo['ref'],
+        priceInPerM: null,
+        priceOutPerM: null,
+      });
+    expect(isModelFreeForPlan(zen, entry('big-pickle'))).toBe(true);
+    expect(isModelFreeForPlan(zen, { ...entry('big-pickle'), priceOutPerM: 0.01 })).toBe(false);
+    expect(isModelFreeForPlan(zen, entry('mimo-v2.6-flash-free'))).toBe(true);
+    expect(isModelFreeForPlan(zen, entry('claude-sonnet-4'))).toBe(false);
+    expect(isModelFreeForPlan(zen, entry('muse-spark-1.3-contributor-free'))).toBe(false);
+    expect(isModelFreeForPlan({ ...zen, freeTierUnsupported: true }, entry('big-pickle'))).toBe(
+      false,
+    );
+  });
   it.each([
     ['anthropic', 'paid', false],
     ['anyapi', 'caution', true],
@@ -193,6 +218,37 @@ describe('isModelFreeForPlan', () => {
     ['openai', 'paid'],
   ] as const)('rejects catalog zero prices from Auto-Free on %s', (id, tag) => {
     expect(isModelFreeForPlan({ id: ProviderIdSchema.parse(id), tag }, model(id))).toBe(false);
+  });
+
+  it('recognizes the discovered funding class of an installed-CLI provider', () => {
+    const cli = {
+      id: ProviderIdSchema.parse('codex-cli'),
+      tag: 'subscription_cli' as const,
+      kind: 'cli' as const,
+    };
+    // A genuinely free CLI route is free for routing by its discovered evidence, even though it has
+    // no monetary price list.
+    expect(
+      isModelFreeForPlan(
+        cli,
+        model('codex-cli', { free: true, priceInPerM: null, priceOutPerM: null }),
+      ),
+    ).toBe(true);
+    // Included-subscription and metered CLI routes stay `free: false`, so they are never treated as
+    // free and can never be used by an API-free profile without an explicit opt-in.
+    expect(
+      isModelFreeForPlan(
+        cli,
+        model('codex-cli', { free: false, priceInPerM: null, priceOutPerM: null }),
+      ),
+    ).toBe(false);
+    // The same evidence outside a CLI provider keeps the existing API pricing rules.
+    expect(
+      isModelFreeForPlan(
+        { id: ProviderIdSchema.parse('groq'), tag: 'legit' as const },
+        model('groq', { free: true, priceInPerM: null, priceOutPerM: null }),
+      ),
+    ).toBe(false);
   });
 
   it('requires explicit trial opt-in', () => {

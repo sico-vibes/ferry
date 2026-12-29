@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { buildCoreEnvironment } from './core-environment.js';
 import { isTrustedRendererOrigin } from './renderer-origin.js';
 import { isExpectedCorePortOrigin } from '../shared/core-port-origin.js';
+import { isAllowlistedExternal } from './external-links.js';
 
 const mainSource = await readFile(join(import.meta.dirname, 'index.ts'), 'utf8');
 const preloadSource = await readFile(join(import.meta.dirname, '../preload/index.ts'), 'utf8');
@@ -20,7 +21,12 @@ describe('Electron security boundary', () => {
       FERRY_E2E_PROVIDER_KEY: 'fixture-key',
     };
 
-    expect(buildCoreEnvironment(source, true)).toEqual({ PATH: 'system-path' });
+    // Packaged: no test overrides cross, and a test launch is forced onto a separate keyring so it
+    // can never write the user's real provider keys.
+    expect(buildCoreEnvironment(source, true)).toEqual({
+      PATH: 'system-path',
+      FERRY_KEYRING_SERVICE: 'Ferry-Test',
+    });
     expect(buildCoreEnvironment({ ...source, FERRY_E2E_USER_DATA_DIR: '' }, false)).toEqual({
       PATH: 'system-path',
     });
@@ -58,7 +64,7 @@ describe('Electron security boundary', () => {
   });
 
   it('guards all IPC handlers and exposes only named preload capabilities', () => {
-    expect(mainSource.match(/ipcMain\.handle\(/g)).toHaveLength(13);
+    expect(mainSource.match(/ipcMain\.handle\(/g)).toHaveLength(17);
     expect(mainSource.match(/ipcMain\.on\(/g)).toHaveLength(2);
     expect(mainSource).toContain('isTrustedSender(event)');
     expect(mainSource).toContain('event.sender === mainWindow.webContents');
@@ -80,6 +86,10 @@ describe('Electron security boundary', () => {
     expect(mainSource).toMatch(
       /ipcMain\.handle\('ferry:app-info',[\s\S]*?if \(!isTrustedSender\(event\)\) throw new Error\('Untrusted IPC sender'\);[\s\S]*?EmptyIpcArgsSchema\.parse\(args\);/,
     );
+    expect(mainSource).toContain("ipcMain.handle('ferry:relaunch'");
+    expect(mainSource).toMatch(
+      /ipcMain\.handle\('ferry:relaunch',[\s\S]*?if \(!isTrustedSender\(event\)\) throw new Error\('Untrusted IPC sender'\);[\s\S]*?EmptyIpcArgsSchema\.parse\(args\);/,
+    );
     expect(mainSource).toMatch(
       /ipcMain\.handle\('ferry:engine-status',[\s\S]*?if \(!isTrustedSender\(event\)\) throw new Error\('Untrusted IPC sender'\);[\s\S]*?EmptyIpcArgsSchema\.parse\(args\);/,
     );
@@ -90,6 +100,18 @@ describe('Electron security boundary', () => {
     expect(mainSource).toMatch(
       /ipcMain\.handle\('ferry:process-metrics',[\s\S]*?if \(!isTrustedSender\(event\)\) throw new Error\('Untrusted IPC sender'\);[\s\S]*?EmptyIpcArgsSchema\.parse\(args\);/,
     );
+    // Tray and notification preferences: trusted sender, and only parsed, typed input.
+    expect(mainSource).toMatch(
+      /ipcMain\.handle\('ferry:shell-preferences',[\s\S]*?if \(!isTrustedSender\(event\)\) throw new Error\('Untrusted IPC sender'\);[\s\S]*?EmptyIpcArgsSchema\.parse\(args\);/,
+    );
+    expect(mainSource).toMatch(
+      /ipcMain\.handle\('ferry:shell-preferences-set',[\s\S]*?if \(!isTrustedSender\(event\)\) throw new Error\('Untrusted IPC sender'\);[\s\S]*?parseShellPreferencePatch\(patch\)/,
+    );
+    expect(mainSource).toMatch(
+      /ipcMain\.handle\('ferry:notify',[\s\S]*?if \(!isTrustedSender\(event\)\) throw new Error\('Untrusted IPC sender'\);[\s\S]*?parseShellNotification\(input\)/,
+    );
+    expect(preloadSource).toContain('notify:');
+    expect(preloadSource).toContain('onShellCommand:');
     expect(preloadSource).toContain('getProcessMetrics:');
     expect(preloadSource).toContain('getEngineStatus:');
     expect(preloadSource).toContain('revealDataFolder:');
@@ -209,13 +231,17 @@ describe('Electron security boundary', () => {
     expect(mainSource).toContain("on('will-navigate'");
     expect(mainSource).toContain("on('will-redirect'");
     expect(mainSource).toContain('void openExternalSafely(url)');
-    expect(mainSource).toContain("protocol === 'https:' || protocol === 'http:'");
+    expect(isAllowlistedExternal('https://opencode.ai/auth')).toBe(true);
+    expect(isAllowlistedExternal('https://console.groq.com/keys')).toBe(true);
+    expect(isAllowlistedExternal('https://cloud.cerebras.ai')).toBe(true);
+    expect(isAllowlistedExternal('https://evil.example')).toBe(false);
+    expect(isAllowlistedExternal('file:///etc/passwd')).toBe(false);
     expect(mainSource).not.toMatch(/shell\.openExternal\(\s*[^u]/);
   });
 
   it('limits the E2E folder hook to un-packaged runs with an isolated user-data directory', () => {
     expect(mainSource).toMatch(
-      /!app\.isPackaged && process\.env\.FERRY_E2E_USER_DATA_DIR && process\.env\.FERRY_E2E_OPEN_FOLDER/,
+      /\(!app\.isPackaged \|\| process\.env\.FERRY_E2E_PACKAGED === '1'\)[\s\S]*process\.env\.FERRY_E2E_USER_DATA_DIR[\s\S]*process\.env\.FERRY_E2E_OPEN_FOLDER/,
     );
   });
 

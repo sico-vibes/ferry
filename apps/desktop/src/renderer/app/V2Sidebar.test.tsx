@@ -8,7 +8,7 @@ import {
   Outlet,
   RouterProvider,
 } from '@tanstack/react-router';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createDemoFerryClient } from '@ferry/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -119,7 +119,7 @@ describe('V2Sidebar new chat', () => {
     expect(queryClient.getQueryData(keys.settings)).toEqual(updatedSettings);
   });
 
-  it('opens About with version, channel, engine, data folder, and license details', async () => {
+  it('opens About with version, channel, data folder, and license details', async () => {
     const client = createDemoFerryClient({ speed: 0, latencyMs: 0 });
     const workspace = (await client.workspaces.list())[0];
     if (!workspace) throw new Error('Workspace fixture missing');
@@ -149,6 +149,7 @@ describe('V2Sidebar new chat', () => {
     queryClient.setQueryData(keys.capacity, await client.quota.capacity());
     const systemInfo = await client.system.info();
     queryClient.setQueryData(keys.system, systemInfo);
+    if (!useUI.getState().leftCollapsed) useUI.getState().toggleLeft();
     render(
       <FerryProvider client={client}>
         <QueryClientProvider client={queryClient}>
@@ -157,15 +158,24 @@ describe('V2Sidebar new chat', () => {
       </FerryProvider>,
     );
 
+    const primaryNav = screen.getByRole('navigation', { name: 'Primary' });
+    expect(within(primaryNav).getByRole('button', { name: 'New chat' })).toBeTruthy();
+    // Projects live in the sidebar list now; there is no Library page.
+    expect(within(primaryNav).queryByRole('button', { name: 'Library' })).toBeNull();
+    expect(within(primaryNav).getByRole('button', { name: 'Models' })).toBeTruthy();
+    expect(screen.getByRole('img', { name: 'Ferry' }).style.width).toBe('18px');
     await userEvent.click(await screen.findByRole('button', { name: /^User menu$/ }));
-    await userEvent.click(await screen.findByRole('menuitem', { name: /^About$/ }));
-    const dialog = await screen.findByRole('dialog', { name: /^About Ferry$/ });
-    expect(dialog.textContent).toContain(window.ferryHost.versions.app);
+    await userEvent.click(await screen.findByRole('menuitem', { name: /^About Ferry$/ }));
+    const dialog = await screen.findByRole('dialog', { name: /^Ferry for (Windows|macOS|Linux)$/ });
+    expect(dialog.textContent).toContain(`Version ${window.ferryHost.versions.app}`);
     expect(dialog.textContent).toContain('beta');
-    expect(dialog.textContent).toContain(systemInfo.version);
+    // The engine version is listed only when it differs from the app's.
+    if (systemInfo.version !== window.ferryHost.versions.app)
+      expect(dialog.textContent).toContain(systemInfo.version);
     expect(dialog.textContent).toContain(systemInfo.dataDir);
     expect(dialog.textContent).toContain('MIT');
     await userEvent.keyboard('{Escape}');
+
     await userEvent.click(await screen.findByRole('button', { name: /^User menu$/ }));
     await userEvent.click(await screen.findByRole('menuitem', { name: /^Help$/ }));
     await waitFor(() => {

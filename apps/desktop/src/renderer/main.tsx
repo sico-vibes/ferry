@@ -1,3 +1,4 @@
+import './theme-bootstrap';
 import '@ferry/ui/styles.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -5,19 +6,28 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   createDemoFerryClient,
   createHybridClient,
+  createRendererFerryClient,
   createMessagePortTransport,
   createRpcFerryClient,
   createWebSocketRpcTransport,
 } from '@ferry/client';
 import type { FerryClient } from '@ferry/client';
-import { FERRY_DOMAINS } from '@ferry/shared';
 import { FerryProvider } from './data/client';
 import { AppRouter } from './router';
 import { isExpectedCorePortOrigin } from '../shared/core-port-origin';
 import './styles.css';
+import './polish.css';
+import './provider-workflows.css';
+import { shouldRetryLocalQuery } from './data/queryRetry';
 
 const queryClient = new QueryClient({
-  defaultOptions: { queries: { staleTime: 20_000, refetchOnWindowFocus: false } },
+  defaultOptions: {
+    queries: {
+      staleTime: 20_000,
+      refetchOnWindowFocus: false,
+      retry: shouldRetryLocalQuery,
+    },
+  },
 });
 const refreshSessionQueries = () => {
   void queryClient.invalidateQueries({ queryKey: ['sessions'] });
@@ -29,11 +39,25 @@ const appRoot = createRoot(root);
 
 const speedParam = new URLSearchParams(location.search).get('speed');
 const configuredSpeed = speedParam === null ? undefined : Number(speedParam);
+const previewParams = new URLSearchParams(location.search);
+const webPreview =
+  import.meta.env.DEV &&
+  (previewParams.get('preview') === 'web' || ['5199', '5211'].includes(location.port));
+const previewScenario = previewParams.get('scenario') ?? 'busy';
+// `?latency=1500` slows every mock call in the web preview so loading states can be reviewed.
+const previewLatency = webPreview ? Number(previewParams.get('latency') ?? Number.NaN) : Number.NaN;
 const mock = createDemoFerryClient({
+  ...(webPreview ? { storage: { load: () => undefined, save: () => undefined } } : {}),
+  ...(Number.isFinite(previewLatency) && previewLatency > 0 ? { latencyMs: previewLatency } : {}),
   ...(configuredSpeed !== undefined && Number.isFinite(configuredSpeed) && configuredSpeed >= 0
     ? { speed: configuredSpeed }
     : {}),
 });
+// Web demo only (the desktop app always has a host bridge): `?theme=light|dark|system` picks the
+// theme, so screenshots and UI checks can cover both themes.
+const demoTheme = previewParams.get('theme');
+if (!window.ferryHost && (demoTheme === 'light' || demoTheme === 'dark' || demoTheme === 'system'))
+  void mock.settings.update({ theme: demoTheme });
 let coreConnectionAttempt = 0;
 let rpcClientSequence = 0;
 const connectCorePort = async (
@@ -123,18 +147,17 @@ const bootstrapClient = async () => {
   }
   const hello = await rpc.hello;
   window.ferryEngineHello = hello;
-  const settings = await rpc.settings.get();
-  const configuredDomains = settings.developer.realDomains;
-  const domains = [
-    ...new Set(configuredDomains.length ? configuredDomains : hello.realDomains),
-  ].filter((domain) => hello.realDomains.includes(domain));
-  const demoDomains = FERRY_DOMAINS.filter((domain) => !domains.includes(domain));
-  if (window.ferryHost && demoDomains.length)
-    console.warn(`Ferry is using mock data for domains: ${demoDomains.join(', ')}`);
-  const hybrid = createHybridClient(mock, rpc, domains);
-  window.ferryHybrid = hybrid;
   window.ferryRpcClient = rpc;
-  return hybrid;
+  if (window.ferryHost) return createRendererFerryClient(mock, rpc, true, hello.realDomains);
+  const settings = await rpc.settings.get();
+  const domains = [
+    ...new Set(
+      settings.developer.realDomains.length ? settings.developer.realDomains : hello.realDomains,
+    ),
+  ].filter((domain) => hello.realDomains.includes(domain));
+  const client = createRendererFerryClient(mock, rpc, false, domains);
+  window.ferryHybrid = createHybridClient(mock, rpc, domains);
+  return client;
 };
 const mountApp = (currentClient: FerryClient) => {
   if (import.meta.env.DEV && new URLSearchParams(location.search).has('perf-render'))
@@ -166,7 +189,10 @@ const showEngineConnectionError = (error: unknown) => {
   );
 };
 const demoMode = new URLSearchParams(location.search).get('demo');
-if (demoMode === 'long' || demoMode === 'exhausted' || demoMode === 'explore-perf') {
+if (
+  !window.ferryHost &&
+  (demoMode === 'long' || demoMode === 'exhausted' || demoMode === 'explore-perf')
+) {
   void import('./perf-demo').then(
     ({ seedExhaustedSession, seedLongTranscript, seedExploreModels }) => {
       if (demoMode === 'long') seedLongTranscript(mock);
@@ -177,6 +203,11 @@ if (demoMode === 'long' || demoMode === 'exhausted' || demoMode === 'explore-per
       mountApp(mock);
     },
   );
+} else if (webPreview) {
+  void import('./web-preview').then(async ({ seedWebPreview }) => {
+    await seedWebPreview(mock, previewScenario);
+    mountApp(mock);
+  });
 } else if (window.ferryHost) {
   void bootstrapClient()
     .then((currentClient) => {

@@ -1,35 +1,133 @@
-import { Profiler, useEffect, useState } from 'react';
+import { Profiler, useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useRouterState } from '@tanstack/react-router';
-import { ChevronRight } from 'lucide-react';
-import { Dialog, UiV2 } from '@ferry/ui';
-import type { SessionId } from '@ferry/shared';
+import { ChevronRight, SlidersHorizontal } from 'lucide-react';
+import { Dialog, UiV2, setTheme } from '@ferry/ui';
+import type { Session, SessionId } from '@ferry/shared';
 import { useFerryClient } from '../data/client';
 import { useFerryEvents } from '../data/events';
-import { keys, useProfiles, useSessions, useSettings } from '../data/queries';
+import { openProjectFolder } from '../data/projects';
+import { keys, useSessions, useSettings } from '../data/queries';
 import { useToasts } from '../state/toasts';
 import { useUI } from '../state/ui';
 import { RightPanel } from './right-panel/RightPanel';
 import { appMounts } from './mounts';
 import { KeyboardShortcutsDialog } from './KeyboardShortcutsDialog';
+import { WorkspaceTrustDialog } from './WorkspaceTrustDialog';
+import { EditProjectDialog } from './EditProjectDialog';
 import { V2Sidebar } from './V2Sidebar';
+import { SettingsDialog } from './SettingsDialog';
 import { V2ChatHeader } from './V2ChatHeader';
 import { BottomPanel } from './BottomPanel';
-import type { UpdateSnapshot } from '../../main/update-state.js';
 import { initializeKeybindings } from '../state/keybindings';
 import { useKeybindings } from '../state/keybindings';
 import { matchesKeybinding } from '@ferry/config/keybindings';
 import { getTitlebarOverlayRightReserve } from './titlebarOverlay';
 
+function WebPreviewControls() {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    const toggle = (event: KeyboardEvent) => {
+      if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'p') {
+        event.preventDefault();
+        setOpen((value) => !value);
+      }
+    };
+    window.addEventListener('keydown', toggle);
+    return () => {
+      window.removeEventListener('keydown', toggle);
+    };
+  }, []);
+  const update = (key: string, value: string) => {
+    const url = new URL(location.href);
+    url.searchParams.set(key, value);
+    location.href = url.href;
+  };
+  if (
+    !import.meta.env.DEV ||
+    (new URLSearchParams(location.search).get('preview') !== 'web' && location.port !== '5199')
+  )
+    return null;
+  return (
+    <>
+      <button
+        aria-label="Preview tools"
+        className="web-preview-toggle"
+        onClick={() => {
+          setOpen((value) => !value);
+        }}
+        type="button"
+      >
+        <SlidersHorizontal aria-hidden="true" size={12} />
+      </button>
+      {open && (
+        <aside className="web-preview-panel" aria-label="Preview tools">
+          <label>
+            Scenario
+            <select
+              defaultValue={new URLSearchParams(location.search).get('scenario') ?? 'busy'}
+              onChange={(event) => {
+                update('scenario', event.target.value);
+              }}
+            >
+              <option value="busy">Busy</option>
+              <option value="empty">Empty</option>
+              <option value="errors">Errors</option>
+            </select>
+          </label>
+          <label>
+            Theme
+            <select
+              defaultValue={new URLSearchParams(location.search).get('theme') ?? 'system'}
+              onChange={(event) => {
+                update('theme', event.target.value);
+              }}
+            >
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+          <label>
+            Size
+            <select
+              defaultValue={
+                new URLSearchParams(location.search).get('size') ??
+                (window.innerWidth < 1280 ? '1024x680' : '1440x900')
+              }
+              onChange={(event) => {
+                update('size', event.target.value);
+              }}
+            >
+              <option value="1024x680">1024 x 680</option>
+              <option value="1440x900">1440 x 900</option>
+            </select>
+          </label>
+          <small>Ctrl+Shift+P closes this panel. Screenshots omit preview tools.</small>
+        </aside>
+      )}
+    </>
+  );
+}
+
 export function AppFrame({ children }: { children: React.ReactNode }) {
+  const browserPreview =
+    import.meta.env.DEV &&
+    (new URLSearchParams(location.search).get('preview') === 'web' || location.port === '5199');
   const client = useFerryClient();
   const navigate = useNavigate();
   const cache = useQueryClient();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const [engineRestarting, setEngineRestarting] = useState(false);
-  const [updateState, setUpdateState] = useState<UpdateSnapshot | null>(null);
   const [titlebarReserve, setTitlebarReserve] = useState(0);
+  const transcriptWidth = useUI((state) => state.transcriptWidth);
+  const motion = useUI((state) => state.motion);
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.transcript = transcriptWidth;
+    root.dataset.motion = motion;
+  }, [transcriptWidth, motion]);
   useEffect(() => {
     const overlay = (
       navigator as Navigator & {
@@ -45,10 +143,15 @@ export function AppFrame({ children }: { children: React.ReactNode }) {
       if (overlay) {
         const area = overlay.getTitlebarAreaRect();
         setTitlebarReserve(
-          getTitlebarOverlayRightReserve(overlay.visible, area, window.innerWidth),
+          getTitlebarOverlayRightReserve(
+            overlay.visible,
+            area,
+            window.innerWidth,
+            browserPreview ? 138 : 0,
+          ),
         );
       } else {
-        setTitlebarReserve(0);
+        setTitlebarReserve(browserPreview ? 138 : 0);
       }
     };
     syncTitlebarReserve();
@@ -58,7 +161,7 @@ export function AppFrame({ children }: { children: React.ReactNode }) {
       window.removeEventListener('resize', syncTitlebarReserve);
       overlay?.removeEventListener?.('geometrychange', syncTitlebarReserve);
     };
-  }, []);
+  }, [browserPreview]);
   useFerryEvents();
   useEffect(() => {
     if (!window.ferryHost) return;
@@ -69,6 +172,29 @@ export function AppFrame({ children }: { children: React.ReactNode }) {
     sync(window.ferryHost.isWindowBackgrounded());
     return window.ferryHost.onWindowBackground(sync);
   }, []);
+  // Tray menu and notification clicks.
+  const createChatRef = useRef<() => Promise<void>>(() => Promise.resolve());
+  useEffect(() => {
+    if (!window.ferryHost) return;
+    return window.ferryHost.onShellCommand((command) => {
+      if (command.type === 'open-models') {
+        void navigate({ to: '/models/health', hash: 'failures' });
+        return;
+      }
+      if (command.type === 'new-chat') {
+        void createChatRef.current();
+        return;
+      }
+      const session = cache
+        .getQueriesData<Session[]>({ queryKey: keys.sessions })
+        .flatMap(([, rows]) => rows ?? [])
+        .find((item) => item.id === command.sessionId);
+      useUI
+        .getState()
+        .openTab({ id: command.sessionId as SessionId, title: session?.title ?? 'Chat' });
+      void navigate({ to: '/s/$sessionId', params: { sessionId: command.sessionId } });
+    });
+  }, [cache, navigate]);
   useEffect(() => {
     if (!window.ferryHost) return;
     let active = true;
@@ -89,18 +215,6 @@ export function AppFrame({ children }: { children: React.ReactNode }) {
   }, []);
   useEffect(() => {
     if (!window.ferryHost) return;
-    let active = true;
-    void window.ferryHost.getUpdateState().then((state) => {
-      if (active) setUpdateState(state);
-    });
-    const off = window.ferryHost.onUpdateState(setUpdateState);
-    return () => {
-      active = false;
-      off();
-    };
-  }, []);
-  useEffect(() => {
-    if (!window.ferryHost) return;
     return window.ferryHost.onOpenWorkspace((path) => {
       void client.workspaces.open(path).then(async (workspace) => {
         useUI.getState().setSelectedWorkspace(workspace.id);
@@ -111,14 +225,19 @@ export function AppFrame({ children }: { children: React.ReactNode }) {
   }, [cache, client, navigate]);
   const { data: sessions = [] } = useSessions();
   const { data: settings } = useSettings();
-  const { data: profiles = [] } = useProfiles();
   useEffect(() => {
     if (!settings) return;
+    setTheme(settings.theme);
     const root = document.documentElement;
     const media = window.matchMedia('(prefers-color-scheme: light)');
     const apply = () => {
       const theme =
         settings.theme === 'system' ? (media.matches ? 'light' : 'dark') : settings.theme;
+      try {
+        localStorage.setItem('ferry.resolvedTheme', theme);
+      } catch {
+        /* Storage can be unavailable. */
+      }
       root.dataset.theme = theme;
       root.classList.toggle('light', theme === 'light');
       root.classList.toggle('dark', theme === 'dark');
@@ -192,28 +311,14 @@ export function AppFrame({ children }: { children: React.ReactNode }) {
   const reviewPage = pathname.includes('/review/');
   const fullCanvasPage = onboardingPage || reviewPage;
   const bottomOpen = useUI((state) => state.bottomOpen);
-  const createChat = async () => {
+  /** New chat without a project; pass a project id to start one inside that project. */
+  const createChat = async (workspaceId: string | null = null) => {
     try {
-      const workspaces = await client.workspaces.list();
-      const selectedWorkspaceId = useUI.getState().selectedWorkspaceId;
-      const workspace = workspaces.find((item) => item.id === selectedWorkspaceId) ?? workspaces[0];
-      if (!workspace) {
-        pushToast({
-          kind: 'warning',
-          title: 'Add a folder first',
-          body: 'Choose a workspace before starting a chat.',
-        });
-        return;
-      }
-      const profileId = profiles.find((profile) => profile.id === settings?.activeProfileId)?.id;
-      const session = await client.sessions.create({
-        workspaceId: workspace.id,
-        ...(profileId ? { profileId } : {}),
-      });
-      openTab({ id: session.id, title: session.title });
-      await cache.invalidateQueries({ queryKey: keys.sessions });
+      // A chat exists only once its first message is sent (HomeCanvas creates it), so "New chat"
+      // just opens the composer instead of leaving an empty session behind.
+      useUI.getState().setSelectedWorkspace(workspaceId);
       useUI.getState().requestComposerFocus();
-      await navigate({ to: '/s/$sessionId', params: { sessionId: session.id } });
+      await navigate({ to: '/' });
     } catch (error) {
       pushToast({
         kind: 'error',
@@ -222,6 +327,7 @@ export function AppFrame({ children }: { children: React.ReactNode }) {
       });
     }
   };
+  createChatRef.current = createChat;
   const closeAndNavigate = (id: string, stop: boolean) => {
     if (stop) void client.sessions.cancel(id as (typeof sessions)[number]['id']);
     const index = tabs.findIndex((tab) => tab.id === id);
@@ -266,9 +372,17 @@ export function AppFrame({ children }: { children: React.ReactNode }) {
       if (matches('shortcuts.open')) {
         event.preventDefault();
         setShortcutsOpen(true);
+      } else if (matches('settings.open')) {
+        event.preventDefault();
+        useUI.getState().openSettings();
       } else if (matches('chat.new')) {
         event.preventDefault();
         void createChat();
+      } else if (matches('folder.open')) {
+        event.preventDefault();
+        void openProjectFolder(client, cache).then((workspace) => {
+          if (workspace) void navigate({ to: '/' });
+        });
       } else if (matches('panel.toggle')) {
         event.preventDefault();
         useUI.getState().toggleRight();
@@ -348,21 +462,45 @@ export function AppFrame({ children }: { children: React.ReactNode }) {
     };
   }, [toastItems, dismissToast]);
 
-  if (onboardingPage) return <main className="ferry-ui v2-onboarding-shell">{children}</main>;
+  if (onboardingPage)
+    return (
+      <div
+        className={`ferry-ui v2-app-shell ${browserPreview ? 'web-preview-shell' : ''}`}
+        data-preview-size={
+          browserPreview
+            ? (new URLSearchParams(location.search).get('size') ??
+              (window.innerWidth < 1280 ? '1024x680' : '1440x900'))
+            : undefined
+        }
+        style={{ '--titlebar-overlay-right': `${String(titlebarReserve)}px` } as CSSProperties}
+      >
+        <V2ChatHeader onboardingMode>
+          <WebPreviewControls />
+        </V2ChatHeader>
+        <main className="ferry-ui v2-onboarding-shell">{children}</main>
+      </div>
+    );
 
   return (
     <div
-      className={`ferry-ui v2-app-shell ${leftCollapsed ? 'left-is-collapsed' : ''} ${rightCollapsed || reviewPage ? 'right-is-collapsed' : ''} ${reviewPage ? 'v2-review-route' : pathname === '/' || pathname.startsWith('/s/') ? 'v2-chat-route' : pathname.startsWith('/settings') ? 'v2-settings-route' : ''}`}
+      className={`ferry-ui v2-app-shell ${browserPreview ? 'web-preview-shell' : ''} ${leftCollapsed ? 'left-is-collapsed' : ''} ${rightCollapsed || reviewPage ? 'right-is-collapsed' : ''} ${reviewPage ? 'v2-review-route' : pathname === '/' || pathname.startsWith('/s/') ? 'v2-chat-route' : pathname.startsWith('/settings') ? 'v2-settings-route' : ''}`}
       data-density={density}
+      data-preview-size={
+        browserPreview
+          ? (new URLSearchParams(location.search).get('size') ??
+            (window.innerWidth < 1280 ? '1024x680' : '1440x900'))
+          : undefined
+      }
       style={{ '--titlebar-overlay-right': `${String(titlebarReserve)}px` } as CSSProperties}
     >
-      <div className="title-strip" aria-hidden="true" />
+      <V2ChatHeader>
+        <WebPreviewControls />
+      </V2ChatHeader>
       <div
         className={`v2-app-grid ${!rightCollapsed && !reviewPage && pathname.startsWith('/s/') ? 'drawer-open' : ''}`}
       >
-        <V2Sidebar onNewChat={() => void createChat()} />
+        <V2Sidebar onNewChat={(workspaceId) => void createChat(workspaceId ?? null)} />
         <main className="v2-main-column">
-          {pathname.startsWith('/s/') && !reviewPage && <V2ChatHeader />}
           {(!networkOnline || simulatedOffline) && (
             <div className="offline-warning" role="status">
               Offline - local work is saved. Provider requests will retry when the network returns.
@@ -371,19 +509,6 @@ export function AppFrame({ children }: { children: React.ReactNode }) {
           {engineRestarting && (
             <div className="engine-restarting" role="status">
               Engine restarting…
-            </div>
-          )}
-          {updateState?.status === 'downloaded' && (
-            <div className="update-banner" role="status">
-              <span>Update available{updateState.version ? ` · ${updateState.version}` : ''}</span>
-              <button
-                type="button"
-                onClick={() => {
-                  void window.ferryHost?.installUpdate();
-                }}
-              >
-                Restart to update
-              </button>
             </div>
           )}
           <div className="canvas-slot">
@@ -506,6 +631,9 @@ export function AppFrame({ children }: { children: React.ReactNode }) {
         </div>
       </Dialog>
       <KeyboardShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
+      <SettingsDialog />
+      <WorkspaceTrustDialog />
+      <EditProjectDialog />
     </div>
   );
 }

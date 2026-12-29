@@ -13,9 +13,11 @@ import {
   routingSettings,
   runCli,
   runPrompt,
+  runExitCode,
 } from '../src/main.js';
 import { ApprovalPrompt, Chat } from '../src/tui.js';
 import { formatCapacity, statusLine } from '../src/format.js';
+import { RunReportSchema } from '@ferry/shared';
 
 function client() {
   return createMockFerryClient({
@@ -26,7 +28,24 @@ function client() {
 }
 
 describe('@ferry/cli', () => {
+  it('maps completed work with warnings to exit zero, and unfinished failures to exit one', () => {
+    expect(runExitCode(true, { outcome: 'completed_with_warnings' })).toBe(0);
+    expect(runExitCode(true, { outcome: 'error' })).toBe(1);
+    expect(runExitCode(false, { outcome: 'error' })).toBe(1);
+  });
   afterEach(() => vi.restoreAllMocks());
+
+  it('prints Caveman input and reply style in profile show and JSON output', async () => {
+    const api = client();
+    const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    expect(await profiles(api, ['show', 'Auto-Free'])).toBe(0);
+    expect(output.mock.calls.at(-1)?.[0]).toContain('Caveman input: lite');
+    expect(output.mock.calls.at(-1)?.[0]).toContain('Reply style: lite');
+    await profiles(api, ['show', 'Auto-Free'], true);
+    expect(JSON.parse(output.mock.calls.at(-1)?.[0]?.toString() ?? '{}')).toMatchObject({
+      optimizers: { cavemanInput: 'lite', terse: 'lite' },
+    });
+  });
 
   it('formats attempt audits with provider, status, and latency for verbose output', () => {
     const details = {
@@ -52,9 +71,12 @@ describe('@ferry/cli', () => {
     expect(
       await gatewayCommand(['keys', 'create', 'CLI fixture'], true, api, undefined, {
         rpm: '30',
+        'paid-backup': 'true',
+        'budget-usd': '2.50',
         concurrency: '2',
         'tokens-per-min': '4000',
         'tokens-per-day': '50000',
+        'allowed-models': 'openrouter/model-a, openrouter/model-b',
       }),
     ).toBe(0);
     const created = JSON.parse(output.mock.calls.at(-1)?.[0]?.toString() ?? '{}') as {
@@ -67,19 +89,24 @@ describe('@ferry/cli', () => {
     expect(JSON.parse(output.mock.calls[0]?.[0]?.toString() ?? '{}')).toMatchObject({
       id: created.key.id,
       rateLimit: 30,
+      paidBackup: true,
+      budgetUsd: 2.5,
       concurrencyLimit: 2,
       tokenLimitPerMinute: 4000,
       tokenLimitPerDay: 50000,
+      allowedModels: ['openrouter/model-a', 'openrouter/model-b'],
     });
     await gatewayCommand(['keys', 'update', created.key.id], true, api, undefined, {
       rpm: '60',
       clear: 'tokens-per-day',
+      'allowed-models': 'openrouter/model-c',
     });
     output.mockClear();
     await gatewayCommand(['keys', 'show', created.key.id], true, api);
     expect(JSON.parse(output.mock.calls[0]?.[0]?.toString() ?? '{}')).toMatchObject({
       rateLimit: 60,
       tokenLimitPerDay: null,
+      allowedModels: ['openrouter/model-c'],
     });
   });
 
@@ -218,10 +245,43 @@ describe('@ferry/cli', () => {
     expect(JSON.parse(emitted)).toMatchObject({ error: { code: 2 } });
   });
 
+  it('documents cloud commands and never prints a non-interactive login password', async () => {
+    const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    expect(await runCli(['cloud', '--help'])).toBe(0);
+    expect(output.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain('migrate-keys');
+    output.mockClear();
+    const before = process.env.FERRY_CLOUD_PASSWORD;
+    process.env.FERRY_CLOUD_PASSWORD = 'cloud-secret-never-echo';
+    try {
+      expect(
+        await runCli([
+          'cloud',
+          'login',
+          '--email',
+          'admin@example.com',
+          '--json',
+          '--engine',
+          'mock',
+        ]),
+      ).toBe(1);
+      expect(output.mock.calls.map(([chunk]) => String(chunk)).join('')).not.toContain(
+        'cloud-secret-never-echo',
+      );
+    } finally {
+      if (before === undefined) delete process.env.FERRY_CLOUD_PASSWORD;
+      else process.env.FERRY_CLOUD_PASSWORD = before;
+    }
+  });
+
   it('shows per-command help and returns usage code 2 for invalid Gateway limits', async () => {
     const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     expect(await runCli(['providers', 'keys', '--help'])).toBe(0);
     expect(output.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain('--stdin');
+    output.mockClear();
+    expect(await runCli(['gateway', 'keys', '--help'])).toBe(0);
+    expect(output.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain(
+      '--allowed-models <ref,ref>',
+    );
     output.mockClear();
     expect(
       await runCli([
@@ -264,7 +324,10 @@ describe('@ferry/cli', () => {
     if (!profile) throw new Error('fixture profile missing');
     const app = render(<Chat client={api} workspace={workspace} profile={profile} />);
     expect(app.lastFrame()).toContain(profile.name);
-    expect(statusLine(profile.name, 'auto', await api.quota.capacity())).toContain('steps left');
+    expect(statusLine(profile.name, 'auto', await api.quota.limits())).toContain('auto');
+    expect(statusLine(profile.name, 'gemini/gemini-flash', await api.quota.limits())).toContain(
+      'daily requests left',
+    );
     app.unmount();
   });
 
@@ -284,6 +347,52 @@ describe('@ferry/cli', () => {
     expect(events.some((event) => event.type === 'session.delta')).toBe(true);
     expect(events.some((event) => event.type === 'session.status')).toBe(true);
   });
+
+  it.each([true, false])(
+    'prints the persisted report and warning at the end of ferry run (JSON: %s)',
+    async (json) => {
+      const api = client();
+      const originalGet = api.sessions.get.bind(api.sessions);
+      const report = RunReportSchema.parse({
+        durationMs: 12000,
+        steps: 2,
+        ownerModel: 'groq/owner',
+        modelsUsed: [{ model: 'groq/owner', steps: 2 }],
+        switches: [],
+        waits: [],
+        failedAttempts: [],
+        tokens: { input: 100, output: 20, reasoning: 0 },
+        filesChanged: [],
+        outcome: 'completed_with_warnings',
+        warnings: ['Final check skipped: rate limits'],
+      });
+      vi.spyOn(api.sessions, 'get').mockImplementation(async (id) => {
+        const detail = await originalGet(id);
+        return { ...detail, session: { ...detail.session, runReport: report } };
+      });
+      const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+      expect(await runPrompt(api, 'Explain the request routing', json)).toBe(0);
+      const lines = output.mock.calls.map((call) => String(call[0]).trim()).filter(Boolean);
+      if (json) {
+        expect(JSON.parse(lines.at(-1) ?? '{}')).toMatchObject({
+          type: 'run.report',
+          outcome: 'completed_with_warnings',
+        });
+        const completed = lines
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+          .find((event) => event.type === 'run.completed');
+        expect(completed).toMatchObject({
+          outcome: 'completed_with_warnings',
+          warnings: report.warnings,
+          report,
+        });
+      } else {
+        expect(lines.at(-1)).toContain('Owner: groq/owner');
+        expect(lines.at(-1)?.split('\n')).toHaveLength(9);
+        expect(lines.at(-1)).toContain('Warning: Final check skipped: rate limits');
+      }
+    },
+  );
 
   it('returns approval exit code 3 for an approval-required scenario', async () => {
     vi.spyOn(process.stdout, 'write').mockImplementation(() => true);

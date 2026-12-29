@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openDatabase, QuotaObservationRepository, RequestRepository } from '@ferry/storage';
 import type { ModelRef, UsageRecord } from '@ferry/shared';
 import type { Catalog } from '@ferry/catalog';
-import { QuotaEngine } from '../src/engine.js';
+import { evaluateProactiveQuota, QuotaEngine } from '../src/engine.js';
 
 const provider = {
   provider: 'gemini',
@@ -43,6 +43,60 @@ const getWindow = (engine: QuotaEngine, providerId: string) => {
 
 describe('QuotaEngine', () => {
   afterEach(() => vi.useRealTimers());
+
+  it('classifies only fresh exact or learned windows as proactive signals', () => {
+    const base = {
+      id: 'daily-tokens',
+      scope: 'provider' as const,
+      modelRef: null,
+      metric: 'tokens' as const,
+      kind: 'fixed_daily' as const,
+      periodLabel: 'daily',
+      used: 9_500,
+      limit: 10_000,
+      remaining: 500,
+      resetAt: '2026-06-02T00:00:00.000Z',
+      observedAt: '2026-06-01T10:00:00.000Z',
+      durationMs: 24 * 60 * 60_000,
+    };
+    const now = Date.parse('2026-06-01T10:01:00.000Z');
+    expect(
+      evaluateProactiveQuota({
+        windows: [{ ...base, confidence: 'exact' }],
+        stepsLeft: 3,
+        inputTokens: 400,
+        outputTokens: 200,
+        now,
+      }).signal,
+    ).toBe('hard');
+    expect(
+      evaluateProactiveQuota({
+        windows: [{ ...base, confidence: 'learned', remaining: 1_000 }],
+        stepsLeft: 3,
+        inputTokens: 400,
+        outputTokens: 200,
+        now,
+      }).signal,
+    ).toBe('soft');
+    expect(
+      evaluateProactiveQuota({
+        windows: [{ ...base, confidence: 'estimated', remaining: 0 }],
+        stepsLeft: 0,
+        inputTokens: 400,
+        outputTokens: 200,
+        now,
+      }).signal,
+    ).toBe('none');
+    expect(
+      evaluateProactiveQuota({
+        windows: [{ ...base, confidence: 'exact', observedAt: '2026-05-01T10:00:00.000Z' }],
+        stepsLeft: 0,
+        inputTokens: 400,
+        outputTokens: 200,
+        now,
+      }).signal,
+    ).toBe('none');
+  });
 
   it('logs quota.updated callback failures without an unhandled throw', async () => {
     vi.useFakeTimers();
@@ -168,7 +222,7 @@ describe('QuotaEngine', () => {
       now,
       catalog: { providers: [provider], models: [] },
     });
-    first.recordUsage(usage('r1', '2026-06-01T09:59:00Z', { sessionId: 's1', taskId: 't1' }));
+    first.recordUsage(usage('r1', '2026-06-01T09:59:00.001Z', { sessionId: 's1', taskId: 't1' }));
     expect(first.queryUsage({ providerId: 'gemini', sessionId: 's1', taskId: 't1' })).toHaveLength(
       1,
     );
@@ -185,12 +239,47 @@ describe('QuotaEngine', () => {
     db.close();
   });
 
+  it('looks up one retained usage event by exact id, upserting in place', () => {
+    const engine = new QuotaEngine({
+      now: () => new Date('2026-06-01T10:00:00Z'),
+      catalog: { providers: [provider], models: [] },
+    });
+    // Unknown id is undefined (an exact miss, no snapshot scan).
+    expect(engine.getUsage('missing')).toBeUndefined();
+    // A retained event keeps its genuinely absent nullable dimensions absent (never coerced to 0).
+    engine.recordUsage(usage('e1', '2026-06-01T09:59:00Z', { inputTokens: 0, outputTokens: 3 }));
+    const first = engine.getUsage('e1');
+    expect(first).toMatchObject({ id: 'e1', inputTokens: 0, outputTokens: 3 });
+    expect(first?.cachedTokens).toBeUndefined();
+    expect(first?.reasoningTokens).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(first, 'cachedTokens')).toBe(false);
+    // Re-recording the same id updates the retained metadata rather than adding a second event.
+    engine.recordUsage(
+      usage('e1', '2026-06-01T09:59:00Z', {
+        inputTokens: 7,
+        outputTokens: 4,
+        cachedTokens: 2,
+        costUsd: 0.5,
+        sessionId: 's1',
+      }),
+    );
+    expect(engine.getUsage('e1')).toMatchObject({
+      inputTokens: 7,
+      outputTokens: 4,
+      cachedTokens: 2,
+      costUsd: 0.5,
+      sessionId: 's1',
+    });
+    expect(engine.queryUsage().filter((record) => record.id === 'e1')).toHaveLength(1);
+    engine.dispose();
+  });
+
   it('learns an observed 429 ceiling from usage and holds it at zero remaining', () => {
     const engine = new QuotaEngine({
       now: () => new Date('2026-06-01T10:00:00Z'),
       catalog: { providers: [provider], models: [] },
     });
-    engine.recordUsage(usage('1', '2026-06-01T09:59:00Z'));
+    engine.recordUsage(usage('1', '2026-06-01T09:59:00.001Z'));
     engine.recordUsage(usage('2', '2026-06-01T09:59:30Z'));
     const id = getWindow(engine, 'gemini').id;
     engine.observe({
@@ -337,7 +426,8 @@ describe('QuotaEngine', () => {
     const before = engine.capacitySummary();
     expect(before.perProvider).toHaveLength(6);
     expect(before.perProvider.find((item) => item.providerId === 'zeta')?.stepsLeft).toBeNull();
-    expect(before.banner?.text).toContain('delta');
+    expect(before.banner).toBeNull();
+    expect(before.lowCapacity).toBe(false);
     expect(before.nextResets.find((reset) => reset.providerId === 'delta')?.at).toBe(
       '2026-03-08T11:00:00.000Z',
     );

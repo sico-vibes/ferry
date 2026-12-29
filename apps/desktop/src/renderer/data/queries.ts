@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import type { SessionId } from '@ferry/shared';
 import { useFerryClient } from './client';
+import { migrateBrowserPreferences } from './migrate-preferences';
 
 export const keys = {
   sessions: ['sessions'] as const,
@@ -8,6 +9,8 @@ export const keys = {
   profiles: ['profiles'] as const,
   settings: ['settings'] as const,
   capacity: ['capacity'] as const,
+  limits: ['quota', 'limits'] as const,
+  health: ['providers', 'health'] as const,
   mcp: ['mcp'] as const,
   workspaces: ['workspaces'] as const,
   system: ['system'] as const,
@@ -34,7 +37,13 @@ export function useProfiles() {
 }
 export function useSettings() {
   const client = useFerryClient();
-  return useQuery({ queryKey: keys.settings, queryFn: () => client.settings.get() });
+  return useQuery({
+    queryKey: keys.settings,
+    queryFn: async () => {
+      const settings = await client.settings.get();
+      return migrateBrowserPreferences(client, settings).catch(() => settings);
+    },
+  });
 }
 export function useSystemInfo() {
   const client = useFerryClient();
@@ -43,6 +52,11 @@ export function useSystemInfo() {
 export function useCapacity() {
   const client = useFerryClient();
   return useQuery({ queryKey: keys.capacity, queryFn: () => client.quota.capacity() });
+}
+/** Per-provider daily/monthly limits Ferry actually knows (kept current by quota.limits.updated). */
+export function useLimits() {
+  const client = useFerryClient();
+  return useQuery({ queryKey: keys.limits, queryFn: () => client.quota.limits() });
 }
 export function useMcpServers() {
   const client = useFerryClient();

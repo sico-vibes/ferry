@@ -1,7 +1,10 @@
 import { z } from 'zod';
 import { ModelRefSchema, ProviderIdSchema } from './ids.js';
-import { TierSchema } from './common.js';
+import { PausedReasonSchema } from './failures.js';
+import { EffortSchema, TierSchema } from './common.js';
 import { ProviderErrorKindSchema } from './quota.js';
+import { CliModelCapabilitiesSchema } from './cli-connection.js';
+export { EffortSchema, type Effort } from './common.js';
 export const ProviderTagSchema = z.enum([
   'legit',
   'promo',
@@ -47,6 +50,8 @@ export const QuotaWindowSchema = z.object({
   remaining: z.number().nonnegative().nullable(),
   resetAt: z.iso.datetime().nullable(),
   confidence: z.enum(['exact', 'estimated', 'learned', 'unknown']),
+  observedAt: z.iso.datetime().nullable().optional(),
+  durationMs: z.number().positive().nullable().optional(),
 });
 export type QuotaWindow = z.infer<typeof QuotaWindowSchema>;
 export const ProviderSchema = z.object({
@@ -69,6 +74,8 @@ export const ProviderSchema = z.object({
   autoDisableStatusCodes: z.array(z.number().int().min(100).max(599)).optional(),
   autoDisableKeywords: z.array(z.string().trim().min(1).max(120)).optional(),
   autoDisableMinutes: z.number().int().min(1).max(1440).optional(),
+  autoPauseAfterFailedRequests: z.number().int().nonnegative().optional(),
+  pausedReason: PausedReasonSchema.nullable().optional(),
   enabled: z.boolean(),
   health: z.enum(['ok', 'cooldown', 'down', 'unknown', 'auth_invalid', 'account_disabled']),
   cooldownUntil: z.iso.datetime().nullable(),
@@ -112,6 +119,18 @@ export const ProbeResultSchema = z.object({
 });
 export type ProbeResult = z.infer<typeof ProbeResultSchema>;
 export const ModelInfoSchema = z.object({
+  /** Successful standard API generation on the saved connection; discovery alone is insufficient. */
+  apiAccessVerified: z.boolean().optional(),
+  /** Verified through the installed OpenCode client; never substitutes for API verification. */
+  cliAccessVerified: z.boolean().optional(),
+  transport: z.enum(['api', 'opencode_cli', 'codex_cli', 'claude_code_cli']).optional(),
+  /** Stable installed-CLI connection id (`CliConnectionKind`) when this model is served by an installed CLI. */
+  cliConnectionId: z.string().min(1).optional(),
+  /** Discovered capabilities for an installed-CLI transport; absent for API models. */
+  cliCapabilities: z.lazy(() => CliModelCapabilitiesSchema).optional(),
+  failing: z.boolean().optional(),
+  verified: z.boolean().optional(),
+  verifiedAt: z.iso.datetime().nullable().optional(),
   ref: ModelRefSchema,
   providerId: ProviderIdSchema,
   name: z.string(),
@@ -119,8 +138,14 @@ export const ModelInfoSchema = z.object({
   tier: TierSchema,
   contextWindow: z.number().int().positive(),
   maxOutput: z.number().int().positive(),
+  /**
+   * False when the provider never reported a real context/output capacity and the numbers above are
+   * conservative placeholders. UIs must show "Not reported" instead of trusting them.
+   */
+  capacityKnown: z.boolean().optional(),
   toolCalling: z.boolean(),
   reasoning: z.boolean(),
+  reasoningEfforts: z.array(EffortSchema).optional(),
   free: z.boolean(),
   priceInPerM: z.number().nonnegative().nullable(),
   priceOutPerM: z.number().nonnegative().nullable(),
@@ -147,8 +172,57 @@ export const ModelInfoSchema = z.object({
   qualityPenalty: z.number().min(0).max(1).optional(),
   qualitySources: z.array(z.string()).optional(),
   qualityDate: z.iso.date().nullable().optional(),
+  /** Catalog facts (models.dev), shown in the model picker only when present. */
+  description: z.string().optional(),
+  releaseDate: z.string().optional(),
+  knowledgeCutoff: z.string().optional(),
+  openWeights: z.boolean().optional(),
+  inputModalities: z.array(z.string()).optional(),
+  gateway: z.object({ keyId: z.string(), keyName: z.string(), modelName: z.string() }).optional(),
 });
 export type ModelInfo = z.infer<typeof ModelInfoSchema>;
+export function isOpenCodeAppModel(
+  model: Pick<
+    ModelInfo,
+    'providerId' | 'free' | 'apiAccessVerified' | 'cliAccessVerified' | 'transport'
+  >,
+): boolean {
+  return (
+    model.providerId === 'opencode' &&
+    model.free &&
+    (model.transport === 'opencode_cli'
+      ? model.cliAccessVerified !== true
+      : model.apiAccessVerified !== true)
+  );
+}
+export function modelAcceptsImages(model: ModelInfo | undefined): boolean {
+  return (
+    model?.capability?.vision === true ||
+    model?.inputModalities?.some((modality) => /^(?:image|images|vision)$/i.test(modality)) === true
+  );
+}
+export const ProviderHealthSnapshotSchema = z.object({
+  providerId: ProviderIdSchema,
+  state: z.enum(['healthy', 'degraded', 'down']),
+  breaker: z.enum(['closed', 'open', 'half_open']),
+  openedAt: z.iso.datetime().nullable(),
+  nextProbeAt: z.iso.datetime().nullable(),
+  lastError: z.string().nullable(),
+  keys: z.array(
+    z.object({
+      keyId: z.string(),
+      cooldownUntil: z.iso.datetime().nullable(),
+      reason: z.string().nullable(),
+    }),
+  ),
+  lockedModels: z.array(
+    z.object({ ref: ModelRefSchema, until: z.iso.datetime(), reason: z.string() }),
+  ),
+  latencyP50Ms: z.number().nonnegative().nullable(),
+  latencyP95Ms: z.number().nonnegative().nullable(),
+  successRate1h: z.number().min(0).max(1).nullable(),
+});
+export type ProviderHealthSnapshot = z.infer<typeof ProviderHealthSnapshotSchema>;
 export const ModelCandidateSchema = z.object({
   ref: ModelRefSchema,
   score: z.number(),

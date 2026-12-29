@@ -1,70 +1,29 @@
-# Ferry status
+# Current status and release evidence
 
-Last updated: 2026-10-04. Ferry is a Windows-first desktop + CLI coding agent: local core over JSON-RPC,
-SQLite storage, free-first provider routing with quota tracking and handoffs, workspace tools with
-checkpoints, measured token optimizers, delegation to Codex / OpenCode / Claude / ACP agents, a local
-OpenAI/Anthropic-compatible Gateway, and subscription OAuth (opt-in). Public beta channel on GitHub
-Releases (`v0.9.0-beta.N`, auto-published on every merge to `main`; installed apps auto-update).
+Snapshot: 2026-10-16; merged revision `7ce91a0816517bcb704882ae96c1a8a0cbe81e8e` on `main`; the validated implementation source is `98ddecc`. PR [#6](https://github.com/sico-vibes/ferry/pull/6) has merged. Hosted CI [workflow 38864343508](https://github.com/sico-vibes/ferry/actions/runs/38864343508) passed its full Linux and Windows gates after early runtime preflights. The local checks and hosted result validate the release candidate; beta publication and downloadable artifacts are reported by the [Beta workflow](https://github.com/sico-vibes/ferry/actions/runs/38866982892) and [GitHub Releases](https://github.com/sico-vibes/ferry/releases). A successful Beta workflow publishes the installer, portable package, and updater feed. The beta version and publication result must match those sources.
 
-## Where we are
+## Verified behavior
 
-1. **Original master plan: complete** (integrated on `main` 2026-09-30; milestones below).
-2. **v0.10 upgrade waves: first batch on `main`** (`41eb69c`, beta `v0.9.0-beta.10`): P0/P2, P1, U1, U5, U2. P3/P6 parked (see below).
-3. **UI remake v2: complete on `main`** (2026-10-02, `a649d0a`): UI-0 foundation, UI-1 shell/Home/Session/drawer (user-approved at checkpoint C-UI, with seamless tone-based separation), UI-2 Library/Models/Settings/Onboarding/Review/palette/states, UI-3 legacy cleanup + polish. Gates: check 63/63, e2e 5/5 phases, 20/20 web flows, screenshots `design/screenshots/v2/` (both themes, 1440 and 1024). Remaining v0.10 work is listed below.
-4. **v0.11 (`docs/plans/v0.11-fixes-and-gateway.md`): complete.** Wave F, N1–N5, CLI parity with v0.11 settings, and shared free-model classification are integrated. `v0.9.0-beta.36` (`24b4851`) is the first green release since N3–N5; N1/N2 integration and the final main-green fixes are included. CLI parity (`e8c60ce`) and free consistency (`826d3a8`) landed after beta.36 on `feat/cli-parity`.
+- Ferry connects installed Codex CLI, Claude Code, and OpenCode to native Ferry chat, Ferry CLI, and Gateway through separate explicit opt-ins. Native tools run under Ferry permissions; Gateway returns tool calls to the external API client, which executes them and sends real results. All three clients completed native and Gateway caller-tool/result rounds, with anonymous OpenCode Big Pickle verified in the tested environment.
+- Auto routing is free-first. Included subscription capacity requires profile opt-in; metered or unknown CLI capacity is not authorized by that toggle. Installed CLI Fast/priority fails closed when a separately billed charge cannot be bounded with a known-price reservation.
+- Model/provider views surface installed CLI discovery, verification, usage, limits, profile routing, and supported effort/speed options. Cached inventory keeps refresh responsive. Usage history attributes the producer when known, marks missing evidence, and avoids inventing older totals. Explicit conversation deletion removes attributable optimizer recovery output; pre-existing orphan rows are not proactively purged.
+- Installed CLI transports support text and caller-tool handoffs. The Workspace browser tool loads a fresh document for each viewport and follows the session/frame/loader lifecycle; it rejects downloads or missing loaders and ignores untagged events. The PowerShell Unicode test retains its original assertion and timeout; its test harness now uses installer-aligned `spawnSync` and phase diagnostics. The production PowerShell encoding helper is unchanged; the refreshed desktop and CLI builds include the browser-tool correction.
+- CI and Beta workflows run two real runtime preflights before their full required gates, without retries, skips, or prewarming. Beta tags are pinned to `github.sha`.
 
-## Current state
+## Validation
 
-| Area | State | Detail |
-|---|---|---|
-| v0.11 | Complete | Wave F and N1–N5 integrated; CLI parity and free-model consistency are on `main`. No v0.11 work remains. |
-| WIP branches | None, except parked P3/P6 | `wave/p3-caching` is parked. Its migration must be renumbered when resumed: `0004` is now `provider_key_entries`, so P3/P6 must use `0005`. |
+- Local independent full gate: 67/67 tasks; Core 584 tests in 64 files, Desktop 249, CLI 179, Workspace 141 with one baseline skip, root 12, no-BOM for 1,365 files, and Prettier. Focused Workspace checks passed 19 tests.
+- Production desktop build and packaged CLI e2e passed; the packaged many-file case completed in 2,383 ms. The 708-screen/12-keyboard UI matrix passed. All 10 installer, update, CLI, uninstall, and portable smoke checks passed while preserving settings, sessions, custom profiles, and a retrievable Gateway key.
+- Hosted Linux and Windows full gates passed in the workflow linked above. The runtime preflights also passed: browser checks on both platforms and both PowerShell test cases on Windows.
 
-## Milestones (original plan)
+## Supported limits
 
-| Milestone | Result | Evidence |
-|---|---|---|
-| M1 real free models finish tasks | ✅ 6/8 live evals on free tiers | `.dev/evals-archive`, `docs/OPTIMIZERS.md` |
-| M2 cross-provider handoff in the UI | ✅ live handoff chain | `design/screenshots/app/m2-live-handoff.png` |
-| M3 optimizer savings | ✅ 304,550 → 69,489 tokens on 23 realistic outputs (correctness-checked); live parity 6/8 vs 6/8 | `pnpm bench:optimizers`, `docs/OPTIMIZERS.md` |
-| M4 real delegations | ✅ Codex rework/accept + reject/restore, OpenCode accept, Claude accept | `scripts/live-delegation.mjs` |
-| M5 CLI | ✅ local engine default, `ferry status`, gateway commands | CLI tests |
-| B6.6 paid guardrails | ✅ confirmation (incl. zero/unknown-price billable), caps gate every candidate incl. handoffs, hard stop, spend vs caps | `design/screenshots/app/paid-*.png` |
-| B10 hardening | ✅ crash-resume + reconnect, DB salvage, offline mode, chaos; security review fixes (`docs/SECURITY-REVIEW.md`); perf budget + axe gate; catalog:check | e2e phases, `docs/PERFORMANCE.md` |
-| B11 release | ✅ unsigned NSIS + portable, auto-update beta channel, CLI on PATH; clean-VM install smoke workflow green (install, hello, CLI status, upgrade keeps data, default/opt-in uninstall, PATH) after fixing 8.3 short-path handoff and silent `/ADD_TO_PATH` / `/REMOVE_DATA` flags | `.github/workflows/beta.yml`, `install-smoke.yml` |
+- Installed CLI connections use the user's current signed-in client account. Ferry does not enroll accounts or import their prior conversation histories.
+- CLI transports do not support images or structured output. Explicit request controls are rejected when the selected bridge cannot enforce them. Fast/priority is unavailable when Ferry cannot bound its separate charge with a known-price reservation.
+- Unavailable quota means unknown; it proves neither exhaustion nor capacity. Missing usage evidence is reported as incomplete rather than estimated. Partial earlier history cannot be proven complete from timestamps alone.
+- Client credentials remain in their client-owned stores. Ferry's locally stored recovery output is removed on explicit conversation deletion when attributable to a valid session ID. Older orphaned recovery rows are not swept; no TTL or startup purge is implemented.
+- These checks cover the named clients and tested paths. They do not guarantee universal free access, unlimited capacity, or failure-free service.
 
-Quality gates on `main`: `pnpm check` (63 tasks) + desktop e2e in 5 isolated phases (web UI flows;
-real domains: core flows, crash resume, paid guardrails; Electron core smoke); GitHub CI on Windows +
-Ubuntu.
+## Maintaining this record
 
-## Remaining v0.10 work (docs/plans/v0.10-upgrade.md)
-
-| Item | State | Branch / worktree |
-|---|---|---|
-| RP1 reasoning-exposure matrix | ✅ on main | `docs/research/reasoning-matrix.md` |
-| P0 perf baseline + budgets, P2 no polling | ✅ on main | `wave/perf-a` |
-| U1 structured agent events (migration 0003) | ✅ on main | `wave/u1-events` |
-| U5 thinking + tool-call timeline (+ paged "show full output", `sessions.readOutput`) | ✅ on main | `wave/u5-timeline` |
-| P1 pagination / Show more / virtualization (+ paid billing metadata for paged models) | ✅ on main | `wave/perf-b` |
-| U2 command palette + keybindings | ✅ on main | `wave/u2-palette` |
-| P3 caching + P6 storage/memory | ⏸ parked: check 63/63 green, but real-domains core flows failed (model picker option never "stable"); bisected to its `renderer/data/events.tsx` handlers. Picker changes were reverted and rebuilt in UI-1. On resume, rebase against the current picker and renumber its migration to `0005` (`0004` is `provider_key_entries`) | `wave/p3-caching` |
-| P4 lighter startup/bundle, P5 render hygiene, P7 smaller install | Not started | — |
-| U3 speed/honesty pass, U4 delegate safety (min versions, CODEX_HOME symlink) | Not started | — |
-| U6 subscription-CLI models + traits picker, U7 plan cards + plan mode | Not started | — |
-| Wave 3 (U8 worktree per thread, U9 per-turn checkpoints, U10 diff review, U11 git actions) | Not started | — |
-| Wave 4 (U12 rich CLI transports, U13 terminals, U14 sidebar shelves, U15 reconnect contract) | Not started | — |
-
-Integration rule: merge green lane branches on an integration branch in `C:\dev\ferry`, run all gates,
-fast-forward `main` only when green; migrations are numbered uniquely (0003 agent events, 0004 provider key
-entries) and must ship in all build targets.
-
-## Known gaps
-
-- Legacy palette tokens remain in a few components after the partial UI-3 cleanup.
-- Packaged time-to-interactive remains above the 2 s target on cold CI runners (advisory warning; fails above 10 s).
-- grep and checkpoint snapshots on a 50k-file repo are slow on this laptop with Defender real-time
-  scanning (see `docs/PERFORMANCE.md`).
-- Gemini is not signed in on the dev machine, so ACP Gemini delegation is untested live.
-- P3/P6 caching and storage work remains parked on `wave/p3-caching`.
-- Catalog prices, provider availability, and free-tier limits change outside Ferry's control. Free-tier coverage needs ongoing upkeep as providers change terms and model access.
-- Code signing is deferred (the unsigned beta is a documented, accepted risk in `docs/SECURITY.md`).
+For later fixes or features, update this page only after the relevant behavior and checks are accepted. Record the exact source revision, gates, evidence locations, and user-visible limits. Keep provider/client support detail in [SUPPORT-MATRIX.md](SUPPORT-MATRIX.md) and setup steps in [CLI-CONNECTIONS.md](CLI-CONNECTIONS.md). Treat local `.dev` logs as supporting evidence; do not copy credentials or raw provider output into documentation.

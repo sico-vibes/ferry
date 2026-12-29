@@ -7,17 +7,21 @@ import {
 } from 'cockatiel';
 import type {
   CapacitySummary,
+  ModelRef,
   ProviderHealth,
   QuotaObservation,
   QuotaWindow,
   UsageRecord,
+  Provider,
+  ProviderLimits as HonestProviderLimits,
 } from '@ferry/shared';
-import { ProviderErrorKindSchema } from '@ferry/shared';
+import { CliAccountKeySchema, ModelRefSchema, ProviderErrorKindSchema } from '@ferry/shared';
 import { newId } from '@ferry/shared';
 import { ProviderLimitsSchema, type Catalog, type ProviderLimits } from '@ferry/catalog';
 import { QuotaObservationRepository, RequestRepository } from '@ferry/storage';
 import { nextReset, remaining, usageIn, windowStart, type WindowSpec } from './windows.js';
 import { QuotaLeaseLedger } from './leases.js';
+import { catalogWindowId, matchesQuotaModel } from './headers.js';
 
 type EventListener = (event: { type: 'quota.updated'; summary: CapacitySummary }) => void;
 type Source = QuotaObservation['source'];
@@ -28,6 +32,93 @@ const confidence: Record<Source, QuotaWindow['confidence']> = {
   catalog: 'estimated',
 };
 const rank: Record<Source, number> = { catalog: 0, learned: 1, header: 2, endpoint: 3 };
+
+/**
+ * Namespaced request-metadata key under which the originally requested logical model ref is retained
+ * in the request's `headers_json`. Provider headers are preserved alongside it, so restart can restore
+ * both the CLI provenance and the pre-routing alias without a schema migration.
+ */
+export const REQUESTED_MODEL_REF_HEADER = 'ferry.requestedModelRef';
+
+/** Keeps only a well-formed opaque CLI account key; malformed metadata (which could be a raw secret) is dropped. */
+export function sanitizeAccountKey(value: unknown): string | null {
+  const parsed = CliAccountKeySchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
+/** Keeps only a plausible connection id; anything else is treated as unknown provenance. */
+export function sanitizeConnectionId(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : null;
+}
+
+/** Validates the originally requested logical model ref; an unparseable alias is dropped. */
+export function sanitizeRequestedModelRef(value: unknown): ModelRef | null {
+  const parsed = ModelRefSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
+/** Provider headers without the namespaced requested-model key, or undefined when nothing remains. */
+function providerHeadersOnly(
+  headers: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (headers === undefined) return undefined;
+  const { [REQUESTED_MODEL_REF_HEADER]: _requested, ...rest } = headers;
+  return Object.keys(rest).length ? rest : undefined;
+}
+
+/** Retained request headers with the requested-model ref namespaced in, or the headers unchanged. */
+function withRequestedModelRef(
+  headers: Record<string, unknown> | undefined,
+  requestedModelRef: ModelRef | null,
+): Record<string, unknown> | undefined {
+  if (requestedModelRef === null) return headers;
+  return { ...(headers ?? {}), [REQUESTED_MODEL_REF_HEADER]: requestedModelRef };
+}
+
+export interface ProactiveQuotaSignal {
+  signal: 'hard' | 'soft' | 'none';
+  windowId?: string;
+  resetAt?: string | null;
+}
+
+/** Classifies only fresh authoritative/learned observations; estimates never cause early reroutes. */
+export function evaluateProactiveQuota(input: {
+  windows: readonly QuotaWindow[];
+  stepsLeft: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  now: number;
+}): ProactiveQuotaSignal {
+  const trusted = input.windows.filter((window) => {
+    if (
+      (window.confidence !== 'exact' && window.confidence !== 'learned') ||
+      !window.observedAt ||
+      !window.durationMs
+    )
+      return false;
+    const age = input.now - Date.parse(window.observedAt);
+    return age >= 0 && age <= window.durationMs;
+  });
+  const expectedTokens = input.inputTokens + input.outputTokens;
+  const hard = trusted.find(
+    (window) =>
+      window.remaining !== null &&
+      (window.metric === 'requests'
+        ? window.remaining < 1
+        : window.metric === 'tokens' && window.remaining < expectedTokens),
+  );
+  if (hard) return { signal: 'hard', windowId: hard.id, resetAt: hard.resetAt };
+  if (trusted.length && input.stepsLeft !== null && input.stepsLeft < 2) {
+    const resetAt = trusted.find((window) => window.resetAt)?.resetAt;
+    return { signal: 'soft', ...(resetAt === undefined ? {} : { resetAt }) };
+  }
+  const soft = trusted.find((window) => {
+    if (window.remaining === null || window.limit === null) return false;
+    const expected = window.metric === 'requests' ? 1 : expectedTokens;
+    return window.remaining < Math.max(expected, window.limit * 0.2);
+  });
+  return soft ? { signal: 'soft', windowId: soft.id, resetAt: soft.resetAt } : { signal: 'none' };
+}
 
 interface ExtendedWindow {
   kind: WindowSpec['kind'];
@@ -46,6 +137,7 @@ export interface QuotaEngineOptions {
   catalog?: Pick<Catalog, 'providers' | 'models'>;
   /** Provider ids that are enabled and have credentials, or are enabled keyless providers. */
   eligibleProviders?: () => readonly string[];
+  eligibleModelRefs?: () => readonly string[];
   requestRepository?: RequestRepository;
   observationRepository?: QuotaObservationRepository;
   now?: () => Date;
@@ -114,6 +206,10 @@ export class QuotaEngine {
   private readonly observations: QuotaObservationRepository | undefined;
   private readonly records = new Map<string, UsageRecord>();
   private readonly snapshots = new Map<string, QuotaObservation>();
+  private readonly windowCache = new Map<
+    string,
+    { at: number; until: number; windows: QuotaWindow[] }
+  >();
   private readonly learned = new Map<string, LearnedLimit>();
   private readonly cooldowns = new Map<string, Cooldown>();
   private readonly breakers = new Map<string, CircuitBreakerPolicy>();
@@ -123,6 +219,7 @@ export class QuotaEngine {
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private readonly pollingTimers = new Set<ReturnType<typeof setTimeout>>();
   private emitTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastMeaningfulSnapshot: string | undefined;
   private readonly providers: ProviderLimits[];
   private readonly models: Catalog['models'];
   private readonly lowThreshold: number;
@@ -187,7 +284,21 @@ export class QuotaEngine {
     const text = (value: unknown): string => (typeof value === 'string' ? value : '');
     const nullableText = (value: unknown): string | null =>
       typeof value === 'string' ? value : null;
+    // A NULL column means the dimension was never reported; a stored 0 is a reported zero. Both must
+    // survive the round trip, so an absent dimension is omitted instead of fabricated as 0.
+    const dimension = (value: unknown): number | undefined =>
+      value === null || value === undefined ? undefined : Number(value);
     const errorKind = ProviderErrorKindSchema.safeParse(row.error_kind);
+    const storedHeaders = this.storedHeaders(row);
+    const requested = ModelRefSchema.safeParse(storedHeaders?.[REQUESTED_MODEL_REF_HEADER]);
+    const providerHeaders = storedHeaders ? providerHeadersOnly(storedHeaders) : undefined;
+    const inputTokens = dimension(row.input_tokens);
+    const outputTokens = dimension(row.output_tokens);
+    const cachedTokens = dimension(row.cached_tokens);
+    const reasoningTokens = dimension(row.reasoning_tokens);
+    const costUsd = dimension(row.cost_usd);
+    const planUnits = dimension(row.plan_units);
+    const latencyMs = dimension(row.latency_ms);
     return {
       id: text(row.id),
       providerId: text(row.provider) as UsageRecord['providerId'],
@@ -197,16 +308,33 @@ export class QuotaEngine {
       taskId: nullableText(row.task_id),
       stepId: nullableText(row.step_id),
       stepKind: nullableText(row.step_kind),
-      inputTokens: Number(row.input_tokens ?? 0),
-      outputTokens: Number(row.output_tokens ?? 0),
-      cachedTokens: Number(row.cached_tokens ?? 0),
-      reasoningTokens: Number(row.reasoning_tokens ?? 0),
-      costUsd: Number(row.cost_usd ?? 0),
-      planUnits: Number(row.plan_units ?? 0),
+      connectionId: sanitizeConnectionId(row.connection_id),
+      accountKey: sanitizeAccountKey(row.account_key),
+      ...(requested.success ? { requestedModelRef: requested.data } : {}),
+      ...(inputTokens === undefined ? {} : { inputTokens }),
+      ...(outputTokens === undefined ? {} : { outputTokens }),
+      ...(cachedTokens === undefined ? {} : { cachedTokens }),
+      ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
+      ...(costUsd === undefined ? {} : { costUsd }),
+      ...(planUnits === undefined ? {} : { planUnits }),
       status: text(row.status),
       errorKind: errorKind.success ? errorKind.data : null,
-      latencyMs: row.latency_ms == null ? undefined : Number(row.latency_ms),
+      ...(latencyMs === undefined ? {} : { latencyMs }),
+      ...(providerHeaders === undefined ? {} : { headers: providerHeaders }),
     };
+  }
+  /** Parses the retained `headers_json` blob; a malformed or non-object value reads as no headers. */
+  private storedHeaders(row: Record<string, unknown>): Record<string, unknown> | undefined {
+    const raw = row.headers_json;
+    if (typeof raw !== 'string' || raw.length === 0) return undefined;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : undefined;
+    } catch {
+      return undefined;
+    }
   }
   private normalizeCatalogWindow(
     providerId: string,
@@ -219,7 +347,7 @@ export class QuotaEngine {
     };
     return {
       ...value,
-      id: `${providerId}:${value.scope}:${value.model ?? '*'}:${value.metric}:${value.kind}`,
+      id: catalogWindowId(providerId, value),
       kind: value.kind,
       tz: value.tz ?? 'UTC',
       length: value.length ?? (value.kind === 'dynamic_5h' ? 300 : 60),
@@ -238,8 +366,20 @@ export class QuotaEngine {
     return () => this.listeners.delete(listener);
   }
   recordUsage(input: UsageRecord): void {
-    const record = {
-      ...input,
+    this.windowCache.delete(input.providerId);
+    // CLI provenance is opaque metadata, never credentials: a malformed account key is dropped rather
+    // than stored, so raw key material can never reach the durable request row.
+    const connectionId = sanitizeConnectionId(input.connectionId);
+    const accountKey = sanitizeAccountKey(input.accountKey);
+    const requestedModelRef = sanitizeRequestedModelRef(input.requestedModelRef);
+    const { requestedModelRef: _requestedModelRef, headers: rawHeaders, ...rest } = input;
+    const providerHeaders = providerHeadersOnly(rawHeaders);
+    const record: UsageRecord = {
+      ...rest,
+      connectionId,
+      accountKey,
+      ...(requestedModelRef === null ? {} : { requestedModelRef }),
+      ...(providerHeaders === undefined ? {} : { headers: providerHeaders }),
       ...(input.inputTokens === undefined ? {} : { inputTokens: Math.max(0, input.inputTokens) }),
       ...(input.outputTokens === undefined
         ? {}
@@ -254,6 +394,7 @@ export class QuotaEngine {
       ...(input.planUnits === undefined ? {} : { planUnits: Math.max(0, input.planUnits) }),
     };
     this.records.set(record.id, record);
+    const storedHeaders = withRequestedModelRef(providerHeaders, requestedModelRef);
     this.requestRepo?.put({
       id: record.id,
       ts: record.occurredAt,
@@ -272,11 +413,21 @@ export class QuotaEngine {
       status: record.status,
       error_kind: record.errorKind ?? null,
       latency_ms: record.latencyMs ?? null,
-      headers: record.headers ?? null,
+      connection_id: connectionId,
+      account_key: accountKey,
+      ...(storedHeaders === undefined ? {} : { headers: storedHeaders }),
     });
     if (record.stepKind) this.updateAverage(record);
     this.scheduleResets();
     this.scheduleEmit();
+  }
+  /**
+   * Exact in-memory lookup of one recorded usage event by id. O(1) map access: no snapshot scan, no
+   * SQL and no second ledger. Lets a consumer carry a Gateway-charged event's cost metadata onto the
+   * native conversation re-record without inventing or double-charging.
+   */
+  getUsage(id: string): UsageRecord | undefined {
+    return this.records.get(id);
   }
   queryUsage(query: UsageQuery = {}): UsageRecord[] {
     return this.allRecords().filter(
@@ -289,6 +440,7 @@ export class QuotaEngine {
     );
   }
   observe(observation: QuotaObservation): void {
+    this.windowCache.delete(observation.providerId);
     const key = this.key(
       observation.providerId,
       observation.windowId,
@@ -305,7 +457,11 @@ export class QuotaEngine {
       };
     }
     if (observation.statusCode === 429) {
-      const current = this.currentWindow(observation.providerId, window);
+      const current = this.currentWindow(
+        observation.providerId,
+        window,
+        observation.modelRef ?? undefined,
+      );
       const currentUsage = current.used;
       const estimated = current.remaining;
       if ((estimated ?? 1) > 0) {
@@ -333,11 +489,17 @@ export class QuotaEngine {
     }
     this.observations?.put(observation);
     const previous = this.snapshots.get(key);
+    const previousExpired = previous?.resetAt
+      ? Date.parse(previous.resetAt) <= this.now().getTime()
+      : previous && window?.kind === 'rolling'
+        ? this.now().getTime() - Date.parse(previous.observedAt) >= (window.length ?? 60) * 1000
+        : false;
     if (
       !previous ||
+      previousExpired ||
       rank[sourceFor(observation)] > rank[sourceFor(previous)] ||
       (rank[sourceFor(observation)] === rank[sourceFor(previous)] &&
-        Date.parse(observation.observedAt) > Date.parse(previous.observedAt))
+        Date.parse(observation.observedAt) >= Date.parse(previous.observedAt))
     ) {
       this.snapshots.set(key, observation);
     }
@@ -346,9 +508,37 @@ export class QuotaEngine {
   }
   private windowDefinitions(providerId: string): ExtendedWindow[] {
     const provider = this.providers.find((item) => item.provider === providerId);
-    return provider?.windows.map((window) => this.normalizeCatalogWindow(providerId, window)) ?? [];
+    const definitions =
+      provider?.windows.map((window) => this.normalizeCatalogWindow(providerId, window)) ?? [];
+    for (const observation of this.snapshots.values()) {
+      if (
+        observation.providerId !== providerId ||
+        !observation.period ||
+        definitions.some((window) => window.id === observation.windowId)
+      )
+        continue;
+      const period = observation.period;
+      definitions.push({
+        id: observation.windowId,
+        scope: observation.modelRef ? 'model' : 'provider',
+        ...(observation.modelRef ? { model: observation.modelRef } : {}),
+        metric: observation.metric,
+        limit: null,
+        kind:
+          period === 'day' ? 'fixed_daily' : period === 'month' ? 'monthly_from_anchor' : 'rolling',
+        tz: 'UTC',
+        time: '00:00',
+        day: 1,
+        length: period === 'hour' ? 3600 : 60,
+      });
+    }
+    return definitions;
   }
-  private currentWindow(providerId: string, target?: ExtendedWindow): QuotaWindow {
+  private currentWindow(
+    providerId: string,
+    target?: ExtendedWindow,
+    selectedModelRef?: string,
+  ): QuotaWindow {
     const window = target ?? this.windowDefinitions(providerId)[0];
     if (!window)
       return {
@@ -363,18 +553,53 @@ export class QuotaEngine {
         remaining: null,
         resetAt: null,
         confidence: 'unknown',
+        observedAt: null,
+        durationMs: null,
       };
     const spec = asWindowSpec(window);
     const now = this.now();
     const matching = this.queryUsage({ providerId }).filter(
-      (record) => window.scope !== 'model' || record.modelRef.includes(window.model ?? ''),
+      (record) =>
+        window.scope !== 'model' ||
+        (selectedModelRef
+          ? record.modelRef === selectedModelRef
+          : matchesQuotaModel(providerId, record.modelRef, window.model ?? '')),
     );
+    const modelRef =
+      window.scope === 'model'
+        ? (selectedModelRef ??
+          this.models.find((model) => matchesQuotaModel(providerId, model.ref, window.model ?? ''))
+            ?.ref ??
+          null)
+        : null;
+    const observation =
+      this.snapshots.get(this.key(providerId, window.id, modelRef ?? undefined)) ??
+      this.snapshots.get(this.key(providerId, window.id));
+    const resetAt = Date.parse(observation?.resetAt ?? '');
+    const shortReset =
+      window.kind === 'rolling' &&
+      (window.length ?? 60) <= 120 &&
+      observation !== undefined &&
+      ['header', 'endpoint'].includes(observation.source) &&
+      resetAt <= now.getTime() &&
+      now.getTime() - resetAt < (window.length ?? 60) * 1000;
     const start = windowStart(now, spec, matching);
-    const end = nextReset(now, spec, matching);
-    const amounts = usageIn({ start, end: now }, matching);
+    // A rolling request frees its slot exactly one period after it was sent.
+    if (spec.kind === 'rolling' || spec.kind === 'dynamic_5h') start.setTime(start.getTime() + 1);
+    // An authoritative provider reset wins over the catalog's approximate rolling
+    // ledger. Keeping pre-reset usage would refuse the lease immediately after pacing.
+    if (shortReset) start.setTime(Math.max(start.getTime(), resetAt));
+    const end = nextReset(
+      now,
+      spec,
+      shortReset
+        ? matching.filter((record) => Date.parse(record.occurredAt) >= start.getTime())
+        : matching,
+    );
+    const amounts = usageIn({ start, end: new Date(now.getTime() + 1) }, matching);
     const inWindow = matching.filter((record) => {
       const timestamp = Date.parse(record.occurredAt);
-      return timestamp >= start.getTime() && timestamp < now.getTime();
+      return timestamp >= start.getTime() && timestamp <= now.getTime();
     });
     const pricedUsd = inWindow.reduce((sum, record) => sum + this.costFor(record), 0);
     const pricedCredits = inWindow.reduce(
@@ -390,21 +615,21 @@ export class QuotaEngine {
           : window.metric === 'usd'
             ? pricedUsd
             : pricedCredits;
-    const normalizedWindowModel = window.model?.toLowerCase().replace(/^.*\//, '');
-    const modelRef = normalizedWindowModel
-      ? (this.models.find(
-          (model) =>
-            model.providerId === providerId &&
-            (model.ref.toLowerCase().endsWith(`/${normalizedWindowModel}`) ||
-              model.family?.toLowerCase() === normalizedWindowModel),
-        )?.ref ?? null)
-      : null;
-    const observation = this.snapshots.get(this.key(providerId, window.id, modelRef ?? undefined));
     const validSnapshot =
-      observation && (!observation.resetAt || Date.parse(observation.resetAt) > now.getTime())
+      observation &&
+      (!observation.resetAt || Date.parse(observation.resetAt) > now.getTime()) &&
+      (observation.resetAt ||
+        nextReset(new Date(observation.observedAt), spec).getTime() > now.getTime()) &&
+      (!!observation.resetAt ||
+        window.kind !== 'rolling' ||
+        now.getTime() - Date.parse(observation.observedAt) < (window.length ?? 60) * 1000)
         ? observation
         : undefined;
-    const learned = this.learned.get(this.key(providerId, window.id, modelRef ?? undefined));
+    const learnedSnapshot = this.learned.get(
+      this.key(providerId, window.id, modelRef ?? undefined),
+    );
+    const learned =
+      learnedSnapshot && learnedSnapshot.expiresAt > now.getTime() ? learnedSnapshot : undefined;
     const learnedLimit =
       learned && learned.expiresAt > now.getTime()
         ? Math.min(
@@ -414,7 +639,11 @@ export class QuotaEngine {
                 ((now.getTime() - learned.observedAt) / (30 * 86400000)),
           )
         : undefined;
-    const limit = validSnapshot?.limit ?? learnedLimit ?? window.limit;
+    const limit =
+      validSnapshot?.limit ??
+      (shortReset ? observation.limit : undefined) ??
+      learnedLimit ??
+      window.limit;
     const authoritative =
       validSnapshot?.remaining ??
       (validSnapshot?.limit != null && validSnapshot.value != null
@@ -423,7 +652,7 @@ export class QuotaEngine {
     return {
       id: window.id,
       scope: window.scope,
-      modelRef,
+      modelRef: modelRef as QuotaWindow['modelRef'],
       metric: window.metric,
       kind:
         window.kind === 'weekly_fixed' || window.kind === 'weekly_from_first_use'
@@ -434,21 +663,144 @@ export class QuotaEngine {
               ? 'dynamic'
               : window.kind,
       periodLabel: window.kind,
-      used,
+      used:
+        validSnapshot?.value ??
+        (limit != null && validSnapshot?.remaining != null
+          ? Math.max(0, limit - validSnapshot.remaining)
+          : used),
       limit,
       remaining: remaining(limit, used, authoritative),
-      resetAt: end.toISOString(),
+      resetAt: validSnapshot?.resetAt ?? end.toISOString(),
       confidence: validSnapshot
         ? confidence[validSnapshot.source]
         : learned
           ? 'learned'
           : 'estimated',
+      observedAt:
+        validSnapshot?.observedAt ?? (learned ? new Date(learned.observedAt).toISOString() : null),
+      durationMs:
+        window.kind === 'rolling'
+          ? (window.length ?? 60) * 1000
+          : window.kind === 'dynamic_5h'
+            ? 5 * 60 * 60_000
+            : window.kind === 'fixed_daily'
+              ? 24 * 60 * 60_000
+              : window.kind === 'weekly_fixed' || window.kind === 'weekly_from_first_use'
+                ? 7 * 24 * 60 * 60_000
+                : 31 * 24 * 60 * 60_000,
     };
   }
   getWindows(providerId: string): QuotaWindow[] {
-    return this.windowDefinitions(providerId).map((window) =>
-      this.currentWindow(providerId, window),
+    const now = this.now().getTime();
+    const cached = this.windowCache.get(providerId);
+    if (cached && now >= cached.at && now < cached.until) return cached.windows;
+    const windows = this.windowDefinitions(providerId).flatMap((window) => {
+      if (window.scope !== 'model') return [this.currentWindow(providerId, window)];
+      const refs = [
+        ...new Set([
+          ...this.models
+            .filter((model) => matchesQuotaModel(providerId, model.ref, window.model ?? ''))
+            .map((model) => model.ref),
+          ...this.queryUsage({ providerId })
+            .filter((record) => matchesQuotaModel(providerId, record.modelRef, window.model ?? ''))
+            .map((record) => record.modelRef),
+          ...[...this.snapshots.values()]
+            .filter(
+              (observation) =>
+                observation.providerId === providerId &&
+                observation.windowId === window.id &&
+                observation.modelRef,
+            )
+            .flatMap((observation) => (observation.modelRef ? [observation.modelRef] : [])),
+        ]),
+      ];
+      return refs.length
+        ? refs.map((ref) => this.currentWindow(providerId, window, ref))
+        : [this.currentWindow(providerId, window)];
+    });
+    const resetTimes = windows
+      .map((window) => Date.parse(window.resetAt ?? ''))
+      .filter((at) => at > now);
+    const futureUsage = this.queryUsage({ providerId })
+      .map((record) => Date.parse(record.occurredAt))
+      .filter((at) => at > now);
+    this.windowCache.set(providerId, {
+      at: now,
+      until: Math.min(now + 100, ...resetTimes, ...futureUsage),
+      windows,
+    });
+    return windows;
+  }
+
+  limits(
+    metadata: readonly Pick<Provider, 'id' | 'name' | 'tag' | 'billingEnabled'>[] = [],
+  ): HonestProviderLimits[] {
+    const providers = new Map(
+      this.providers.map((provider) => [
+        provider.provider,
+        {
+          id: provider.provider as Provider['id'],
+          name: provider.name,
+          tag: provider.tag,
+          billingEnabled: false,
+        },
+      ]),
     );
+    for (const provider of metadata)
+      providers.set(provider.id, { ...provider, billingEnabled: provider.billingEnabled ?? false });
+    return [...providers.values()].map((provider) => {
+      const windows: HonestProviderLimits['windows'] = this.getWindows(provider.id).flatMap(
+        (window) => {
+          const definition = this.windowDefinitions(provider.id).find(
+            (item) => item.id === window.id,
+          );
+          const period =
+            definition?.kind === 'fixed_daily' ||
+            (definition?.kind === 'rolling' && definition.length === 86400)
+              ? 'day'
+              : definition?.kind === 'monthly_from_anchor'
+                ? 'month'
+                : undefined;
+          if (!period) return [];
+          const source = (
+            this.snapshots.get(this.key(provider.id, window.id, window.modelRef ?? undefined)) ??
+            this.snapshots.get(this.key(provider.id, window.id))
+          )?.source;
+          return [
+            {
+              metric: window.metric,
+              period,
+              limit: window.limit,
+              used: window.used,
+              remaining: window.remaining,
+              resetAt: window.resetAt,
+              source:
+                window.confidence === 'exact'
+                  ? source === 'endpoint'
+                    ? 'endpoint'
+                    : 'header'
+                  : window.confidence === 'learned'
+                    ? 'learned'
+                    : 'published',
+              observedAt: window.observedAt ?? null,
+              ...(window.scope === 'model'
+                ? { model: window.modelRef ?? `${provider.id}/${definition?.model ?? '*'}` }
+                : {}),
+            },
+          ];
+        },
+      );
+      return {
+        providerId: provider.id,
+        providerName: provider.name,
+        state: windows.some((window) => window.limit !== null || window.remaining !== null)
+          ? 'known'
+          : provider.billingEnabled || provider.tag === 'paid'
+            ? 'paid_no_limit'
+            : 'no_published_limit',
+        windows,
+      };
+    });
   }
 
   acquireLease(providerId: string, modelRef: string, tokens: number): (() => void) | undefined {
@@ -515,13 +867,39 @@ export class QuotaEngine {
     if (record.headers?.offPeak === true) cost *= multipliers?.offPeak ?? 1;
     return cost;
   }
-  private stepsFor(providerId: string, modelRef?: string): number | null {
-    const windows = this.getWindows(providerId);
+  private stepsFor(
+    providerId: string,
+    modelRef?: string,
+    eligibleRefs?: readonly string[],
+    windowSnapshot?: readonly QuotaWindow[],
+  ): number | null {
+    const windows = (windowSnapshot ?? this.getWindows(providerId)).filter(
+      (window) => window.scope === 'provider' || !modelRef || window.modelRef === modelRef,
+    );
+    if (!modelRef && windows.some((window) => window.scope === 'model')) {
+      const models = this.models.filter(
+        (model) =>
+          model.providerId === providerId && (!eligibleRefs || eligibleRefs.includes(model.ref)),
+      );
+      if (models.length) {
+        // A provider can still serve another independent model pool. Unknown or
+        // unbounded pools must not be advertised as exhausted because one model is.
+        // Profile eligibility is supplied once by capacitySummary; request routing
+        // can use a different session profile and must not rescan settings per model.
+        let best = 0;
+        for (const model of models) {
+          const steps = this.stepsFor(providerId, model.ref, undefined, windows);
+          if (steps === null) return null;
+          best = Math.max(best, steps);
+        }
+        return best;
+      }
+    }
     const model = modelRef ?? this.models.find((entry) => entry.providerId === providerId)?.ref;
     const bounded = windows.some((window) => {
       if (window.limit === null) return false;
       const definition = this.windowDefinitions(providerId).find((item) => item.id === window.id);
-      return definition?.kind !== 'rolling' || (definition.length ?? 0) >= 3600;
+      return definition?.kind !== 'rolling' || (definition.length ?? 0) >= 86400;
     });
     if (!model || !bounded) return null;
     const average = [...this.averages.entries()]
@@ -537,7 +915,7 @@ export class QuotaEngine {
     for (const window of windows) {
       if (window.remaining === null) continue;
       const definition = this.windowDefinitions(providerId).find((item) => item.id === window.id);
-      if (definition?.kind === 'rolling' && (definition.length ?? 0) < 3600) continue;
+      if (definition?.kind === 'rolling' && (definition.length ?? 0) < 86400) continue;
       if (window.metric === 'requests') candidates.push(window.remaining);
       if (window.metric === 'tokens') candidates.push(Math.floor(window.remaining / avgTokens));
       if ((window.metric === 'usd' || window.metric === 'credits') && avgCost > 0)
@@ -550,6 +928,7 @@ export class QuotaEngine {
   }
   capacitySummary(): CapacitySummary {
     const eligibleProviderIds = this.options.eligibleProviders?.();
+    const eligibleModelRefs = this.options.eligibleModelRefs?.();
     const providers = [...new Set(this.providers.map((provider) => provider.provider))].filter(
       (providerId) => !eligibleProviderIds || eligibleProviderIds.includes(providerId),
     );
@@ -559,16 +938,41 @@ export class QuotaEngine {
         .map((window) => window.resetAt)
         .filter((value): value is string => Boolean(value))
         .sort();
-      const stepsLeft = this.stepsLeft(providerId);
+      const stepsLeft = this.stepsFor(providerId, undefined, eligibleModelRefs, windows);
       const restrictive = windows
         .filter((window) => window.limit !== null)
         .map((window) =>
           Math.max(0, Math.min(1, (window.remaining ?? 0) / Math.max(1, window.limit ?? 1))),
         );
+      const models = this.models.filter(
+        (model) =>
+          model.providerId === providerId &&
+          (!eligibleModelRefs || eligibleModelRefs.includes(model.ref)),
+      );
+      // Independent model pools are alternatives: use the best routable pool, still
+      // bounded by every shared provider window, rather than the worst model's pool.
+      const modelHeadroom = windows.some((window) => window.scope === 'model')
+        ? models.map((model) => {
+            const ratios = windows
+              .filter(
+                (window) =>
+                  (window.scope === 'provider' || window.modelRef === model.ref) &&
+                  window.limit !== null,
+              )
+              .map((window) =>
+                Math.max(0, Math.min(1, (window.remaining ?? 0) / Math.max(1, window.limit ?? 1))),
+              );
+            return ratios.length ? Math.min(...ratios) : 1;
+          })
+        : [];
       return {
         providerId: providerId as CapacitySummary['perProvider'][number]['providerId'],
         stepsLeft,
-        percent: restrictive.length ? Math.round(Math.min(...restrictive) * 100) : null,
+        percent: modelHeadroom.length
+          ? Math.round(Math.max(...modelHeadroom) * 100)
+          : restrictive.length
+            ? Math.round(Math.min(...restrictive) * 100)
+            : null,
         nextResetAt: resets[0] ?? null,
       };
     });
@@ -599,16 +1003,21 @@ export class QuotaEngine {
     return {
       stepsLeftToday,
       percentRemaining,
-      lowCapacity: Boolean(low),
+      // Capacity is low only if every routable provider is at or below the threshold.
+      // Unknown/unbounded capacity is usable, not evidence of exhaustion.
+      lowCapacity:
+        perProvider.length > 0 &&
+        perProvider.every((provider) => (provider.percent ?? 100) <= this.lowThreshold),
       perProvider,
       nextResets,
-      banner: low
-        ? {
-            text: `Low capacity — ${low.providerId} resets soon`,
-            actionLabel: 'Add provider',
-            action: 'add_provider',
-          }
-        : null,
+      banner:
+        low && perProvider.every((provider) => (provider.percent ?? 100) <= this.lowThreshold)
+          ? {
+              text: `Low capacity — ${low.providerId} resets soon`,
+              actionLabel: 'Add provider',
+              action: 'add_provider',
+            }
+          : null,
       updatedAt: this.now().toISOString(),
     };
   }
@@ -627,6 +1036,7 @@ export class QuotaEngine {
     const current = this.cooldowns.get(key) ?? { until: 0, failures: 0 };
     if (error === 'auth_invalid' || error === 'account_disabled') {
       this.cooldowns.set(key, { ...current, terminal: error });
+      this.scheduleEmit();
       return { health: error, cooldownUntil: null, retry: false };
     }
     if (error === '429') {
@@ -635,12 +1045,17 @@ export class QuotaEngine {
         ? Math.max(this.now().getTime() + delay, Date.parse(resetAt))
         : this.now().getTime() + delay;
       this.cooldowns.set(key, { until, failures: current.failures + 1 });
+      this.scheduleEmit();
+      this.scheduleResets();
       return { health: 'cooldown', cooldownUntil: new Date(until).toISOString(), retry: true };
     }
     return { health: 'down', cooldownUntil: null, retry: true };
   }
   noteSuccess(providerId: string, modelRef: string, keyId: string): void {
-    this.cooldowns.delete(this.cooldownKey(providerId, modelRef, keyId));
+    if (this.cooldowns.delete(this.cooldownKey(providerId, modelRef, keyId))) {
+      this.scheduleEmit();
+      this.scheduleResets();
+    }
   }
   health(
     providerId: string,
@@ -688,6 +1103,31 @@ export class QuotaEngine {
     this.emitTimer = setTimeout(() => {
       try {
         const event = { type: 'quota.updated' as const, summary: this.capacitySummary() };
+        const snapshot = JSON.stringify({
+          stepsLeftToday: event.summary.stepsLeftToday,
+          percentRemaining: event.summary.percentRemaining,
+          lowCapacity: event.summary.lowCapacity,
+          providers: event.summary.perProvider.map(({ providerId, stepsLeft, percent }) => ({
+            providerId,
+            stepsLeft,
+            percent,
+          })),
+          windows: event.summary.perProvider.flatMap(({ providerId }) =>
+            this.getWindows(providerId).map(({ id, modelRef, used, remaining, limit }) => ({
+              providerId,
+              id,
+              modelRef,
+              used,
+              remaining,
+              limit,
+            })),
+          ),
+          cooldowns: [...this.cooldowns.entries()].filter(
+            ([, value]) => value.terminal !== undefined || value.until > this.now().getTime(),
+          ),
+        });
+        if (snapshot === this.lastMeaningfulSnapshot) return;
+        this.lastMeaningfulSnapshot = snapshot;
         this.options.emit?.(event);
         for (const listener of this.listeners) {
           try {
@@ -709,10 +1149,12 @@ export class QuotaEngine {
   private scheduleResets(): void {
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
-    const soonest = this.providers
-      .flatMap((provider) =>
+    const soonest = [
+      ...this.providers.flatMap((provider) =>
         this.getWindows(provider.provider).map((window) => Date.parse(window.resetAt ?? '')),
-      )
+      ),
+      ...[...this.cooldowns.values()].map((cooldown) => cooldown.until),
+    ]
       .filter((at) => at > this.now().getTime())
       .sort((a, b) => a - b)[0];
     if (soonest) {
@@ -721,7 +1163,8 @@ export class QuotaEngine {
           this.scheduleEmit();
           this.scheduleResets();
         },
-        Math.min(soonest - this.now().getTime(), 2_147_000_000),
+        // Rolling usage at the boundary expires one millisecond after its inclusive start.
+        Math.min(soonest - this.now().getTime() + 1, 2_147_000_000),
       );
       timer.unref();
       this.timers.add(timer);

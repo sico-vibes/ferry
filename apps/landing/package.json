@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start",
+    "start": "node scripts/serve-static.mjs",
     "typecheck": "next typegen && tsc --noEmit",
     "lint": "eslint src test next.config.ts vitest.config.ts postcss.config.mjs",
     "test": "vitest run"

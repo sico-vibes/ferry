@@ -12,7 +12,7 @@ export interface UpdateSource {
   autoDownload: boolean;
   checkForUpdates(): Promise<unknown>;
   downloadUpdate(): Promise<unknown>;
-  quitAndInstall(): void;
+  quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void;
   on(event: string, listener: (...args: unknown[]) => void): this;
 }
 
@@ -90,8 +90,22 @@ export class UpdateController {
     }
   }
 
-  install(): void {
-    if (this.snapshot.status === 'downloaded') this.source.quitAndInstall();
+  install(): boolean {
+    if (this.snapshot.status !== 'downloaded') {
+      this.fail('The update is no longer ready to install. Download it again.');
+      return false;
+    }
+    try {
+      this.source.quitAndInstall(true, true);
+      return this.getSnapshot().status === 'downloaded';
+    } catch (error) {
+      this.fail(error instanceof Error ? error.message : String(error));
+      return false;
+    }
+  }
+
+  fail(message: string): void {
+    this.patch({ status: 'error', error: message });
   }
 
   private getVersion(info: unknown): string | null {

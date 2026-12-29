@@ -8,6 +8,7 @@ import { DEFAULT_ROUTING_SETTINGS } from '@ferry/shared';
 import type { ModelInfo, Provider, ProviderKey } from '@ferry/shared';
 import { FerryProvider } from '../../data/client';
 import { ModelsCanvas } from './Explore';
+import { useUI } from '../../state/ui';
 
 const pushToast = vi.fn();
 const navigate = vi.fn();
@@ -21,6 +22,7 @@ let removeKeyEntrySpy: ReturnType<typeof vi.fn>;
 let probeSpy: ReturnType<typeof vi.fn>;
 let modelListSpy: ReturnType<typeof vi.fn>;
 let oauthLoginSpy: ReturnType<typeof vi.fn>;
+let settingsUpdateSpy: ReturnType<typeof vi.fn>;
 vi.mock('../../state/toasts', () => ({
   useToasts: (selector: (state: { push: typeof pushToast }) => unknown) =>
     selector({ push: pushToast }),
@@ -80,6 +82,7 @@ function setup() {
 }
 
 beforeEach(() => {
+  useUI.getState().setExploreFilter('All');
   pushToast.mockReset();
   navigate.mockReset();
   providerListSpy = vi.fn().mockResolvedValue([
@@ -157,6 +160,11 @@ beforeEach(() => {
     return { items: filtered.slice(offset, offset + limit), total: filtered.length };
   });
   oauthLoginSpy = vi.fn().mockResolvedValue(undefined);
+  settingsUpdateSpy = vi.fn().mockResolvedValue({
+    routing: DEFAULT_ROUTING_SETTINGS,
+    subscriptionOAuthAcknowledged: ['anthropic'],
+    allowSubscriptionOAuthRouting: false,
+  });
   client = {
     providers: {
       list: providerListSpy,
@@ -194,15 +202,14 @@ beforeEach(() => {
     },
     settings: {
       get: vi.fn().mockResolvedValue({
+        browserPreferencesMigrated: true,
+        permissionRules: [],
+        logRetentionDays: 30,
         routing: DEFAULT_ROUTING_SETTINGS,
         subscriptionOAuthAcknowledged: [],
         allowSubscriptionOAuthRouting: false,
       }),
-      update: vi.fn().mockResolvedValue({
-        routing: DEFAULT_ROUTING_SETTINGS,
-        subscriptionOAuthAcknowledged: ['anthropic'],
-        allowSubscriptionOAuthRouting: false,
-      }),
+      update: settingsUpdateSpy,
     },
     on: vi.fn(() => () => undefined),
   } as unknown as FerryClient;
@@ -210,6 +217,42 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('Models providers and catalog', () => {
+  it('filters paid API providers separately from free providers', async () => {
+    const user = userEvent.setup();
+    setup();
+    await screen.findByRole('button', { name: 'Test Mistral' });
+    await user.click(
+      within(screen.getByRole('navigation', { name: 'Provider filters' })).getByRole('button', {
+        name: 'Paid',
+      }),
+    );
+    expect(screen.getByText('OpenAI')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Test Mistral' })).toBeNull();
+  });
+  it('saves a Zen account key through the standard API without identity overrides', async () => {
+    providerListSpy.mockResolvedValue([
+      provider({
+        id: 'opencode' as Provider['id'],
+        name: 'OpenCode Zen',
+        tag: 'promo',
+        keyStatus: 'missing',
+        enabled: false,
+      }),
+    ]);
+    const user = userEvent.setup();
+    setup();
+    const setupButton = (await screen.findAllByRole('button', { name: 'Set up Zen' }))[0];
+    if (!setupButton) throw new Error('Missing Zen setup');
+    await user.click(setupButton);
+    const dialog = await screen.findByRole('dialog', { name: 'Manage OpenCode Zen connection' });
+    expect(within(dialog).queryByRole('switch', { name: 'Use anonymous Zen access' })).toBeNull();
+    await user.type(within(dialog).getByLabelText('API key'), 'fixture-standard-api-key');
+    await user.click(within(dialog).getByRole('button', { name: 'Save connection' }));
+    await waitFor(() => {
+      expect(setKeySpy).toHaveBeenCalledWith('opencode', 'fixture-standard-api-key');
+    });
+    expect(settingsUpdateSpy).not.toHaveBeenCalled();
+  });
   it('requires explicit suspension risk acknowledgement before login', async () => {
     const user = userEvent.setup();
     setup();
@@ -261,9 +304,29 @@ describe('Models providers and catalog', () => {
         body: 'Invalid API key',
       });
     });
+
+    const accessError = "OpenCode's free tier can only be used from within OpenCode";
+    probeSpy.mockResolvedValueOnce({
+      ok: false,
+      keyValid: true,
+      latencyMs: null,
+      message: accessError,
+      windows: [],
+      models: [],
+      errorKind: 'unsupported_free_tier',
+    });
+    await user.click(screen.getByRole('button', { name: 'Test Mistral' }));
+    await waitFor(() => {
+      expect(screen.getByRole('status').textContent).toBe(accessError);
+      expect(pushToast).toHaveBeenCalledWith({
+        kind: 'error',
+        title: 'Provider test failed',
+        body: accessError,
+      });
+    });
   }, 20_000);
 
-  it('keeps providers needing attention visible above the collapsed group', async () => {
+  it('lists providers needing attention first in the providers table', async () => {
     sessionStorage.removeItem('ferry:list:explore:providers');
     providerListSpy.mockResolvedValue([
       ...Array.from({ length: 7 }, (_, index) =>
@@ -282,7 +345,9 @@ describe('Models providers and catalog', () => {
     expect(
       await screen.findByRole('button', { name: 'Test Provider needing attention' }),
     ).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Show more providers (2)' })).toBeTruthy();
+    const rows = within(screen.getByRole('table', { name: 'Providers' })).getAllByRole('row');
+    expect(rows).toHaveLength(9);
+    expect(rows[1]?.textContent).toContain('Provider needing attention');
   });
 
   it('opens the provider key dialog from Add provider', async () => {
@@ -305,7 +370,7 @@ describe('Models providers and catalog', () => {
     const keyDialog = await screen.findByRole('dialog', { name: 'Manage Mistral key' });
     const routingSection = within(keyDialog).getByRole('region', { name: 'Provider routing' });
     expect(within(keyDialog).getByLabelText('API key')).toBeTruthy();
-    expect(within(keyDialog).getByRole('region', { name: 'Key health policy' })).toBeTruthy();
+    expect(within(keyDialog).getByRole('group', { name: 'Key health policy' })).toBeTruthy();
     expect(routingSection).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Save key' }));
     expect((await screen.findByRole('alert')).textContent).toContain('Enter an API key');
@@ -315,8 +380,13 @@ describe('Models providers and catalog', () => {
       expect(setKeySpy).toHaveBeenCalledWith('mistral', 'demo-mistral-key');
     });
     await user.click(screen.getByRole('button', { name: 'Remove Key 1' }));
-    expect(screen.getByRole('alert').textContent).toContain('Remove Key 1?');
-    await user.click(screen.getByRole('button', { name: 'Remove key' }));
+    const confirmation = screen.getByRole('alertdialog', { name: 'Remove key entry?' });
+    expect(confirmation.textContent).toContain('Remove Key 1 from Ferry.');
+    await user.click(within(confirmation).getByRole('button', { name: 'Cancel' }));
+    expect(removeKeyEntrySpy).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Remove Key 1' }));
+    const repeatedConfirmation = screen.getByRole('alertdialog', { name: 'Remove key entry?' });
+    await user.click(within(repeatedConfirmation).getByRole('button', { name: 'Remove key' }));
     await waitFor(() => {
       expect(removeKeyEntrySpy).toHaveBeenCalledWith('mistral', '1');
     });
@@ -367,7 +437,11 @@ describe('Models providers and catalog', () => {
     setup();
     await user.click(await screen.findByRole('tab', { name: 'Models' }));
     await screen.findByText('Model 01');
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Models per page' }), '25');
+    await user.click(
+      within(screen.getByRole('radiogroup', { name: 'Models per page' })).getByRole('radio', {
+        name: '25',
+      }),
+    );
     expect(await screen.findByText('1–25 of 60')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Next' }));
     expect(await screen.findByText('26–50 of 60')).toBeTruthy();

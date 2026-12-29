@@ -93,6 +93,30 @@ describe('logical model mapping', () => {
     });
   });
 });
+
+describe('No profile built-in', () => {
+  it('allows every tier and provider, disables roles and leaves profile caps unset', () => {
+    const direct = BUILTIN_PROFILES.find((item) => item.id === 'profile_builtin_direct');
+    expect(direct).toMatchObject({
+      name: 'No profile',
+      builtin: true,
+      pinned: false,
+      allowedProviders: 'all',
+      paidAllowed: true,
+      affinityMode: 'soft',
+      caps: { sessionUsd: null, dailyUsd: null, monthlyUsd: null },
+      roles: { enabled: false },
+    });
+    expect(direct?.tierByStep).toEqual({
+      plan: ['T1', 'T2', 'T3'],
+      edit: ['T1', 'T2', 'T3'],
+      search: ['T1', 'T2', 'T3'],
+      summarize: ['T1', 'T2', 'T3'],
+      review: ['T1', 'T2', 'T3'],
+      long_context: ['T1', 'T2', 'T3'],
+    });
+  });
+});
 const provider: Provider = {
   id: 'groq' as Provider['id'],
   name: 'Groq',
@@ -136,6 +160,96 @@ const task: TaskRecord = {
 };
 
 describe('step classification and routing', () => {
+  it('enforces profile model selections while leaving unrestricted profiles unchanged', () => {
+    const other: ModelInfo = { ...model, ref: 'groq/alternate-selection' as ModelInfo['ref'] };
+    const input = {
+      models: [model, other],
+      providers: [provider],
+      capacity,
+      profile: { ...profile, name: 'Custom selection', fallbackChain: [] },
+      step: 'plan' as const,
+      estimate: { inputTokens: 1, requiresTools: true },
+    };
+    expect(scoreModels(input)).toHaveLength(2);
+    expect(
+      scoreModels({ ...input, profile: { ...input.profile, allowedModelRefs: [model.ref] } }).map(
+        (candidate) => candidate.ref,
+      ),
+    ).toEqual([model.ref]);
+    expect(
+      scoreModels({ ...input, profile: { ...input.profile, allowedModelRefs: [] } }),
+    ).toHaveLength(0);
+  });
+  it('excludes OpenCode-only free models even with custom headers', () => {
+    const zen: Provider = {
+      ...provider,
+      id: 'opencode' as Provider['id'],
+      tag: 'promo',
+      freePlan: { sourceUrl: 'https://opencode.ai/docs/zen/', models: ['*-free', 'big-pickle'] },
+    };
+    const free: ModelInfo = {
+      ...model,
+      ref: 'opencode/big-pickle' as ModelInfo['ref'],
+      providerId: zen.id,
+    };
+    const paid: ModelInfo = {
+      ...free,
+      ref: 'opencode/claude-sonnet-4' as ModelInfo['ref'],
+      free: false,
+      priceInPerM: 3,
+      priceOutPerM: 15,
+    };
+    const input = {
+      models: [free, paid],
+      providers: [zen],
+      profile: { ...profile, paidAllowed: false, allowedProviders: 'all_free' as const },
+      capacity: { ...capacity, providers: [zen] },
+      step: 'plan' as const,
+      estimate: { inputTokens: 1 },
+    };
+    expect(scoreModels(input)).toHaveLength(0);
+    const routing = {
+      ...DEFAULT_ROUTING_SETTINGS,
+      providerOverrides: {
+        opencode: {
+          stripParams: [],
+          forceParams: {},
+          statusRemaps: [],
+          headers: { 'user-agent': 'opencode/1.18.35' },
+        },
+      },
+    };
+    expect(scoreModels({ ...input, routing })).toHaveLength(0);
+    expect(
+      resolveFallbackChain({
+        ...input,
+        routing,
+        inputTokens: 1,
+        chain: [{ provider: zen.id, patterns: ['big-pickle'] }],
+      }).models.map((candidate) => candidate.ref),
+    ).toEqual([]);
+    expect(
+      scoreModels({ ...input, routing, providers: [{ ...zen, freeTierUnsupported: true }] }),
+    ).toHaveLength(0);
+  });
+  it('uses minimumContext for eligibility after compaction', () => {
+    const small = { ...model, ref: 'groq/small' as ModelInfo['ref'], contextWindow: 1_000 };
+    const large = { ...model, ref: 'groq/large' as ModelInfo['ref'], contextWindow: 8_000 };
+    const input = {
+      models: [small, large],
+      providers: [provider],
+      capacity,
+      profile,
+      step: 'plan' as const,
+      estimate: { inputTokens: 20_000, contextTokens: 500, minimumContext: 1_200 },
+    };
+    expect(scoreModels(input).map(({ ref }) => ref)).toContain(large.ref);
+    expect(scoreModels(input).map(({ ref }) => ref)).not.toContain(small.ref);
+    expect(
+      explainModelRouting(input).find(({ modelRef }) => modelRef === small.ref)?.reasons,
+    ).toContain('context 1000 below minimum context');
+  });
+
   it('only routes Kilo models covered by its sourced plan or priced at zero through Auto-Free', () => {
     const autoFree = BUILTIN_PROFILES.find((item) => item.id === 'profile_builtin_auto_free');
     if (!autoFree) throw new Error('Auto-Free profile fixture is missing');
@@ -207,7 +321,7 @@ describe('step classification and routing', () => {
       models: [model],
       providers: [provider],
       capacity,
-      profile,
+      profile: { ...profile, routingObjective: 'balanced' as const },
       step: 'plan' as const,
       estimate: { inputTokens: 1, requiresTools: true },
     };
@@ -1106,6 +1220,30 @@ describe('briefing budget properties', () => {
         });
         return results.length === 0;
       }),
+    );
+  });
+});
+
+describe('distinct routing objectives', () => {
+  it('gives Fast extra responsiveness weight and Long Context extra context headroom', () => {
+    const large = { ...model, ref: 'groq/large' as ModelInfo['ref'], contextWindow: 512_000 };
+    const input = {
+      models: [model, large],
+      providers: [provider],
+      capacity,
+      profile,
+      step: 'plan' as const,
+      estimate: { inputTokens: 1_000 },
+    };
+    const balanced = scoreModels(input);
+    const fast = scoreModels({ ...input, profile: { ...profile, routingObjective: 'latency' } });
+    const long = scoreModels({ ...input, profile: { ...profile, routingObjective: 'context' } });
+    expect(fast[0]?.scoreBreakdown?.latency ?? 0).toBeGreaterThan(
+      balanced[0]?.scoreBreakdown?.latency ?? 0,
+    );
+    expect(long[0]?.ref).toBe(large.ref);
+    expect(long[0]?.scoreBreakdown?.tierFit).toBeGreaterThan(
+      balanced[0]?.scoreBreakdown?.tierFit ?? 0,
     );
   });
 });

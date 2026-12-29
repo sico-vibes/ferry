@@ -1,28 +1,33 @@
+import { isOpenCodeAppModel } from '@ferry/shared';
+import { SkeletonTable, SkeletonStat } from '@ferry/ui';
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useRouterState } from '@tanstack/react-router';
-import { ArrowDown, ArrowUp, ArrowUpRight, Check, Search, X } from 'lucide-react';
-import type { OAuthProvider, Provider } from '@ferry/shared';
+import { ArrowDown, ArrowUp, ArrowUpRight, Check, Plus, Search, X } from 'lucide-react';
+import type { ModelInfo, OAuthProvider, Provider } from '@ferry/shared';
 import {
   EmptyState,
   ErrorState,
-  BrandIcon,
-  ProviderCard,
-  DataUseBadge,
-  dataUseStatus,
-  TagBadge,
+  ProviderLogo,
   Section,
-  ShowMoreList,
+  SegmentedControl,
   Skeleton,
   UiV2,
   PageHeader,
 } from '@ferry/ui';
+import { ProvidersTable } from '../ProvidersTable';
+import { ModelTableName } from '../ModelTableName';
+import { InstalledCliConnections } from '../InstalledCliConnections';
 import { useFerryClient } from '../../data/client';
 import { useToasts } from '../../state/toasts';
 import { useUI } from '../../state/ui';
 import { ProviderKeyDialog } from '../ProviderKeyDialog';
+import { ProviderReadiness } from '../ProviderReadiness';
 import { OAuthProviderRows } from '../OAuthProviderRows';
+import { ZenSetupPrompt } from '../ZenSetupPrompt';
 import { UsageTab } from './Usage';
+import { PausedProviders } from './Failures';
+import { HealthTab } from './Health';
 
 type ModelSort =
   | 'name'
@@ -33,10 +38,16 @@ type ModelSort =
   | 'free'
   | 'priceInPerM'
   | 'priceOutPerM';
+const modelNumberFormat = new Intl.NumberFormat();
 const modelFilters = ['All tiers', 'T1', 'T2', 'T3'] as const;
 const freeFilters = ['All', 'Free', 'Paid'] as const;
 const compact = (value: number | null) =>
   value === null ? '—' : value === 0 ? 'Free' : `$${value.toFixed(2)}`;
+const unitPrice = (model: ModelInfo, value: number | null) =>
+  model.cliCapabilities &&
+  ['included_subscription', 'unknown'].includes(model.cliCapabilities.billing)
+    ? '—'
+    : compact(value);
 
 export function ModelsCanvas() {
   const client = useFerryClient();
@@ -45,9 +56,11 @@ export function ModelsCanvas() {
   const routeTab =
     pathname === '/models/usage'
       ? 'usage'
-      : pathname === '/models/catalog'
-        ? 'models'
-        : 'providers';
+      : pathname === '/models/health'
+        ? 'health'
+        : pathname === '/models/catalog'
+          ? 'models'
+          : 'providers';
   const [selectedTab, setSelectedTab] = useState(routeTab);
   const cache = useQueryClient();
   const pushToast = useToasts((state) => state.push);
@@ -73,6 +86,7 @@ export function ModelsCanvas() {
   const [activeOAuthProvider, setActiveOAuthProvider] = useState<OAuthProvider | null>(null);
   const [riskAcknowledged, setRiskAcknowledged] = useState(false);
   const [oauthLoading, setOauthLoading] = useState(false);
+  const [pendingOAuthId, setPendingOAuthId] = useState<string | null>(null);
   const [probing, setProbing] = useState<string | null>(null);
   const [probeFeedback, setProbeFeedback] = useState<Record<string, string>>({});
   const [recentlyUpdatedProviderIds, setRecentlyUpdatedProviderIds] = useState<Set<string>>(
@@ -87,7 +101,7 @@ export function ModelsCanvas() {
     queryKey: ['providers'],
     queryFn: () => client.providers.list(),
   });
-  const { data: modelPage = { items: [], total: 0 } } = useQuery({
+  const { data: modelPage = { items: [], total: 0 }, isPending: modelsPending } = useQuery({
     queryKey: ['models', modelSearch, modelTier, modelKind, sort, modelOffset, effectiveModelLimit],
     queryFn: () =>
       client.models.page({
@@ -102,7 +116,12 @@ export function ModelsCanvas() {
       }),
   });
   const { items: models, total: modelTotal } = modelPage;
-  const { data: oauthProviders = [] } = useQuery({
+  const {
+    data: oauthProviders = [],
+    isPending: oauthPending,
+    error: oauthError,
+    refetch: refetchOAuth,
+  } = useQuery({
     queryKey: ['oauth-providers'],
     queryFn: () => client.oauth.list(),
   });
@@ -155,6 +174,10 @@ export function ModelsCanvas() {
     const query = search.trim().toLowerCase();
     const matchesFilter =
       providerFilter === 'All' ||
+      (providerFilter === 'Paid' &&
+        (['paid', 'credits', 'subscription_cli'].includes(provider.tag) ||
+          provider.id === 'openrouter' ||
+          provider.billingEnabled === true)) ||
       (providerFilter === 'Free' &&
         provider.tag !== 'paid' &&
         provider.tag !== 'subscription_oauth' &&
@@ -165,6 +188,7 @@ export function ModelsCanvas() {
         (provider.keyStatus === 'valid' || provider.keyStatus === 'not_applicable'));
     return (
       provider.tag !== 'subscription_oauth' &&
+      provider.kind !== 'cli' &&
       matchesFilter &&
       (!query || provider.name.toLowerCase().includes(query) || provider.id.includes(query))
     );
@@ -176,7 +200,19 @@ export function ModelsCanvas() {
     ...pinnedProviders,
     ...visibleProviders.filter((provider) => !isPriority(provider)),
   ];
-  const providerListInitialCount = Math.max(6, pinnedProviders.length);
+  const providerById = useMemo(
+    () => new Map(providers.map((provider) => [provider.id, provider])),
+    [providers],
+  );
+  const oauthRiskProviders = useMemo(
+    () =>
+      new Set(
+        oauthProviders
+          .filter((provider) => provider.riskLevel === 'high')
+          .map((provider) => provider.id),
+      ),
+    [oauthProviders],
+  );
   const visibleModels = models;
 
   const openAdd = () => {
@@ -208,7 +244,18 @@ export function ModelsCanvas() {
             ? result.message
             : `Key invalid \u00B7 ${result.message}`,
       }));
-      if (!result.ok) pushToast({ kind: 'error', title: 'Key invalid', body: result.message });
+      if (!result.ok)
+        pushToast({
+          kind: 'error',
+          title: result.keyValid ? 'Provider test failed' : 'Key invalid',
+          body: result.message,
+        });
+      else
+        pushToast({
+          kind: 'success',
+          title: `${provider.name} connected`,
+          body: result.latencyMs === null ? 'CLI available' : `${String(result.latencyMs)} ms`,
+        });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Try again.';
       setProbeFeedback((current) => ({ ...current, [provider.id]: message }));
@@ -251,11 +298,14 @@ export function ModelsCanvas() {
         await client.settings.update({
           subscriptionOAuthAcknowledged: [...acknowledged, provider.id],
         });
+      setActiveOAuthProvider(null);
+      setPendingOAuthId(provider.id);
       await client.oauth.login(provider.id, ...(gateway ? [{ gateway }] : []));
       await cache.invalidateQueries({ queryKey: ['oauth-providers'] });
       setActiveOAuthProvider(null);
       setRiskAcknowledged(false);
     } catch (error) {
+      if (error instanceof Error && /cancel/i.test(error.message)) return;
       pushToast({
         kind: 'error',
         title: 'Subscription login failed',
@@ -263,6 +313,7 @@ export function ModelsCanvas() {
       });
     } finally {
       setOauthLoading(false);
+      setPendingOAuthId(null);
     }
   };
   const requestOAuthAction = (provider: OAuthProvider, gateway?: string) => {
@@ -282,25 +333,27 @@ export function ModelsCanvas() {
       className="v2-models-page min-h-0 w-full flex-1 overflow-y-auto px-8 py-8"
     >
       <div className="mx-auto grid w-full max-w-[1040px] gap-6">
-        <PageHeader
-          title="Models"
-          subtitle="Providers, model capabilities and usage"
-          primaryAction={
-            <UiV2.Button onClick={openAdd}>
-              <span aria-hidden="true">+</span>
-              Add provider
-            </UiV2.Button>
-          }
-        />
+        <PageHeader title="Models" subtitle="Providers, model capabilities and usage" />
+        {selectedTab !== 'health' && (
+          <PausedProviders
+            providers={providers}
+            onViewFailures={() => {
+              setSelectedTab('health');
+              void navigate({ to: '/models/health', hash: 'failures' });
+            }}
+          />
+        )}
         <UiV2.Tabs
           onValueChange={(value) => {
             setSelectedTab(value);
             const path =
               value === 'usage'
                 ? '/models/usage'
-                : value === 'models'
-                  ? '/models/catalog'
-                  : '/models';
+                : value === 'health'
+                  ? '/models/health'
+                  : value === 'models'
+                    ? '/models/catalog'
+                    : '/models';
             void navigate({ to: path });
           }}
           value={selectedTab}
@@ -309,6 +362,7 @@ export function ModelsCanvas() {
             <UiV2.TabsTrigger value="providers">Providers</UiV2.TabsTrigger>
             <UiV2.TabsTrigger value="models">Models</UiV2.TabsTrigger>
             <UiV2.TabsTrigger value="usage">Usage</UiV2.TabsTrigger>
+            <UiV2.TabsTrigger value="health">Health</UiV2.TabsTrigger>
           </UiV2.TabsList>
           <UiV2.TabsContent className="grid gap-6" value="providers">
             <div className="flex flex-wrap items-center gap-4">
@@ -340,7 +394,7 @@ export function ModelsCanvas() {
                 aria-label="Provider filters"
                 className="flex flex-wrap gap-1 rounded-button bg-muted p-1"
               >
-                {(['All', 'Free', 'Needs attention', 'Configured'] as const).map((item) => (
+                {(['All', 'Free', 'Paid', 'Needs attention', 'Configured'] as const).map((item) => (
                   <button
                     aria-pressed={providerFilter === item}
                     className={`rounded-control px-3 py-1.5 text-ui-label transition-colors ${providerFilter === item ? 'bg-card text-foreground' : 'text-muted-foreground hover:text-foreground'}`}
@@ -354,8 +408,14 @@ export function ModelsCanvas() {
                   </button>
                 ))}
               </nav>
-              <span className="ml-auto text-ui-meta tabular-nums text-muted-foreground">
-                {visibleProviders.length} providers
+              <span className="ml-auto flex items-center gap-3">
+                <span className="text-ui-meta tabular-nums text-muted-foreground">
+                  {visibleProviders.length} providers
+                </span>
+                <UiV2.Button onClick={openAdd} size="sm">
+                  <Plus aria-hidden="true" />
+                  Add provider
+                </UiV2.Button>
               </span>
             </div>
             {providersLoading ? (
@@ -367,41 +427,13 @@ export function ModelsCanvas() {
                 onAction={() => void refetchProviders()}
               />
             ) : visibleProviders.length > 0 ? (
-              <ShowMoreList
-                items={providerListItems}
-                groupKey="explore:providers"
-                initialCount={providerListInitialCount}
-                label="providers"
-                listClassName="provider-card-grid grid grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))] gap-3"
-                renderItem={(provider) => (
-                  <li
-                    className="min-w-0 list-none"
-                    id={`provider-${provider.id}`}
-                    key={provider.id}
-                  >
-                    <ProviderCard
-                      onManageKey={() => {
-                        openManage(provider);
-                      }}
-                      priority={settings?.routing.providerPriorities[provider.id] ?? 0}
-                      weight={settings?.routing.providerWeights[provider.id] ?? 1}
-                      onTest={() => void probe(provider)}
-                      onToggle={(enabled) => void toggleProvider(provider, enabled)}
-                      probing={probing === provider.id}
-                      provider={provider}
-                    />
-                    {probeFeedback[provider.id] && (
-                      <p
-                        aria-label={probeFeedback[provider.id]}
-                        aria-live="polite"
-                        className="text-ui-meta text-muted-foreground"
-                        role="status"
-                      >
-                        {probeFeedback[provider.id]}
-                      </p>
-                    )}
-                  </li>
-                )}
+              <ProvidersTable
+                feedback={probeFeedback}
+                onManage={openManage}
+                onTest={(provider) => void probe(provider)}
+                onToggle={(provider, enabled) => void toggleProvider(provider, enabled)}
+                providers={providerListItems}
+                testing={probing}
               />
             ) : providers.length === 0 ? (
               <div className="grid gap-2 py-10 text-center">
@@ -420,13 +452,22 @@ export function ModelsCanvas() {
                 }}
               />
             )}
+            <InstalledCliConnections />
             <Section title="Subscription sign-ins">
+              <ZenSetupPrompt />
               <OAuthProviderRows
+                pendingProviderId={pendingOAuthId}
                 onLogin={requestOAuthAction}
                 onLogout={requestOAuthAction}
+                loading={oauthPending}
                 providers={oauthProviders}
+                loadError={oauthError ? oauthError.message : null}
+                onRetry={() => void refetchOAuth()}
               />
             </Section>
+            <div className="py-6">
+              <ProviderReadiness />
+            </div>
           </UiV2.TabsContent>
           <UiV2.TabsContent className="min-w-0" value="models">
             <Section ariaLabel="Model comparison" className="grid gap-3">
@@ -489,28 +530,29 @@ export function ModelsCanvas() {
                   aria-live="polite"
                   className="text-ui-meta tabular-nums text-muted-foreground"
                 >
-                  {modelTotal === 0
-                    ? '0 models'
-                    : `${String(modelOffset + 1)}–${String(Math.min(modelOffset + effectiveModelLimit, modelTotal))} of ${new Intl.NumberFormat().format(modelTotal)}`}
+                  {modelsPending ? (
+                    <SkeletonStat />
+                  ) : modelTotal === 0 ? (
+                    '0 models'
+                  ) : (
+                    `${modelNumberFormat.format(modelOffset + 1)}–${modelNumberFormat.format(Math.min(modelOffset + effectiveModelLimit, modelTotal))} of ${modelNumberFormat.format(modelTotal)}`
+                  )}
                 </span>
-                <label className="flex items-center gap-2 text-ui-meta text-muted-foreground">
+                <span className="flex items-center gap-2 text-ui-meta text-muted-foreground">
                   Rows
-                  <select
-                    aria-label="Models per page"
-                    className="h-9 rounded-control border border-input bg-background px-3 text-ui-body text-foreground"
-                    onChange={(event) => {
-                      setModelLimit(Number(event.target.value));
+                  <SegmentedControl
+                    label="Models per page"
+                    onValueChange={(value) => {
+                      setModelLimit(Number(value));
                       setModelOffset(0);
                     }}
-                    value={modelLimit}
-                  >
-                    {[25, 50, 100].map((size) => (
-                      <option key={size} value={size}>
-                        {size}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                    options={[25, 50, 100].map((size) => ({
+                      value: String(size),
+                      label: String(size),
+                    }))}
+                    value={String(modelLimit)}
+                  />
+                </span>
               </div>
               <div
                 className="model-table-scroll"
@@ -534,64 +576,33 @@ export function ModelsCanvas() {
                   <tbody>
                     {visibleModels.map((model) => (
                       <tr
-                        className="h-10 border-b border-border last:border-0 hover:bg-muted/50"
+                        className="h-16 border-b border-border last:border-0 hover:bg-muted/50"
                         key={model.ref}
                       >
-                        <td
-                          className="max-w-56 truncate px-3 font-medium text-foreground"
-                          title={model.name}
-                        >
-                          <span>{model.name}</span>
-                          {providers.find((provider) => provider.id === model.providerId)?.tag ===
-                            'promo' && (
-                            <span
-                              className="ml-2 rounded-full bg-warning/10 px-2 py-0.5 text-ui-meta text-warning"
-                              title="Promotional — may end without notice"
-                            >
-                              Promo
-                            </span>
-                          )}
-                          {providers.find((provider) => provider.id === model.providerId)?.tag ===
-                            'trial' && <TagBadge className="ml-2" kind="trial" />}
-                          {model.quality !== null && model.quality !== undefined && (
-                            <span className="ml-2 text-ui-meta text-muted-foreground">
-                              Quality {Math.round(model.quality * 100)}%
-                            </span>
-                          )}
-                          {dataUseStatus(
-                            providers.find((provider) => provider.id === model.providerId)?.dataUse,
-                          ) === 'training' && (
-                            <span className="ml-2 inline-block align-middle">
-                              <DataUseBadge
-                                dataUse={
-                                  providers.find((provider) => provider.id === model.providerId)
-                                    ?.dataUse
-                                }
-                              />
-                            </span>
-                          )}
-                          {oauthProviders.some(
-                            (provider) =>
-                              model.providerId === provider.id && provider.riskLevel === 'high',
-                          ) && (
-                            <span
-                              className="ml-2 rounded-full bg-warning/10 px-2 py-0.5 text-ui-meta text-warning"
-                              title="Unofficial subscription access may lead to account suspension"
-                            >
-                              Subscription OAuth · risk
-                            </span>
-                          )}
-                        </td>
+                        <ModelTableName
+                          model={model}
+                          provider={providerById.get(model.providerId)}
+                          oauthRisk={oauthRiskProviders.has(model.providerId)}
+                        />
                         <td className="px-3 text-muted-foreground">
-                          {providerNames[model.providerId] ?? model.providerId}
+                          <span className="inline-flex items-center gap-2">
+                            <ProviderLogo
+                              name={providerNames[model.providerId] ?? model.providerId}
+                              providerId={model.providerId}
+                              size={14}
+                            />
+                            {providerNames[model.providerId] ?? model.providerId}
+                          </span>
                         </td>
                         <td className="px-3">
                           <span className="rounded-full bg-muted px-2 py-1 text-muted-foreground">
-                            {model.tier}
+                            {{ T1: 'Top', T2: 'Strong', T3: 'Light' }[model.tier]}
                           </span>
                         </td>
                         <td className="px-3 tabular-nums text-muted-foreground">
-                          {new Intl.NumberFormat().format(model.contextWindow)}
+                          {model.capacityKnown === false
+                            ? 'Not reported'
+                            : modelNumberFormat.format(model.contextWindow)}
                         </td>
                         <td className="px-3">
                           {model.toolCalling ? (
@@ -605,22 +616,40 @@ export function ModelsCanvas() {
                           )}
                         </td>
                         <td className="px-3 text-muted-foreground">
-                          {model.free ? 'Free' : 'Paid'}
+                          {isOpenCodeAppModel(model) ? (
+                            <span>Free · check access</span>
+                          ) : model.free ? (
+                            'Free'
+                          ) : model.cliCapabilities ? (
+                            model.cliCapabilities.billing === 'included_subscription' ? (
+                              'Included'
+                            ) : model.cliCapabilities.billing === 'metered' ? (
+                              'Metered'
+                            ) : (
+                              'Unknown'
+                            )
+                          ) : (
+                            'Paid'
+                          )}
                         </td>
                         <td className="px-3 tabular-nums text-muted-foreground">
-                          {compact(model.priceInPerM)}
+                          {unitPrice(model, model.priceInPerM)}
                         </td>
                         <td className="px-3 tabular-nums text-muted-foreground">
-                          {compact(model.priceOutPerM)}
+                          {unitPrice(model, model.priceOutPerM)}
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
-                {visibleModels.length === 0 && (
-                  <p className="p-5 text-center text-ui-body text-muted-foreground">
-                    No models match these filters.
-                  </p>
+                {modelsPending ? (
+                  <SkeletonTable rows={8} columns={7} />
+                ) : (
+                  visibleModels.length === 0 && (
+                    <p className="p-5 text-center text-ui-body text-muted-foreground">
+                      No models match these filters.
+                    </p>
+                  )
                 )}
               </div>
               <nav aria-label="Models pages" className="flex items-center justify-end gap-2">
@@ -649,6 +678,9 @@ export function ModelsCanvas() {
           </UiV2.TabsContent>
           <UiV2.TabsContent value="usage">
             <UsageTab />
+          </UiV2.TabsContent>
+          <UiV2.TabsContent value="health">
+            <HealthTab />
           </UiV2.TabsContent>
         </UiV2.Tabs>
       </div>
@@ -683,7 +715,7 @@ export function ModelsCanvas() {
                   }}
                   variant="ghost"
                 >
-                  <BrandIcon label={provider.name} slug={provider.brand ?? provider.name} />
+                  <ProviderLogo name={provider.name} providerId={provider.id} size={24} />
                   <span className="min-w-0 flex-1">
                     <strong className="block text-ui-label font-medium text-foreground">
                       {provider.name}

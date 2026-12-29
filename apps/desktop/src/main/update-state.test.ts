@@ -10,6 +10,26 @@ class FakeUpdater extends EventEmitter implements UpdateSource {
 }
 
 describe('UpdateController', () => {
+  it('publishes an error and stays alive when quitAndInstall throws', () => {
+    const updater = new FakeUpdater();
+    const updates = new UpdateController(updater);
+    const listener = vi.fn();
+    updates.subscribe(listener);
+    updater.emit('update-downloaded', { version: '1.0.0' });
+    updater.quitAndInstall.mockImplementation(() => {
+      throw new Error('installer failed');
+    });
+    expect(updates.install()).toBe(false);
+    expect(listener).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: 'error', error: 'installer failed' }),
+    );
+  });
+  it('publishes an error when the downloaded state is lost before installation', () => {
+    const updates = new UpdateController(new FakeUpdater());
+    expect(updates.install()).toBe(false);
+    expect(updates.getSnapshot().status).toBe('error');
+    expect(updates.getSnapshot().error).toContain('no longer ready');
+  });
   it('defaults to auto-download and publishes available then downloaded state', () => {
     const updater = new FakeUpdater();
     const updates = new UpdateController(updater);
@@ -23,6 +43,7 @@ describe('UpdateController', () => {
 
     expect(states).toEqual(['available', 'downloaded']);
     expect(updater.quitAndInstall).toHaveBeenCalledOnce();
+    expect(updater.quitAndInstall).toHaveBeenCalledWith(true, true);
   });
 
   it('checks on request and captures updater errors', async () => {
@@ -40,7 +61,7 @@ describe('UpdateController', () => {
     const updater = new FakeUpdater();
     const updates = new UpdateController(updater);
 
-    updates.install();
+    expect(updates.install()).toBe(false);
     expect(updater.quitAndInstall).not.toHaveBeenCalled();
     expect(updates.setAutoDownload(false).autoDownload).toBe(false);
     expect(updater.autoDownload).toBe(false);
@@ -55,5 +76,14 @@ describe('UpdateController', () => {
     await updates.download();
 
     expect(updater.downloadUpdate).toHaveBeenCalledOnce();
+  });
+
+  it('installs a downloaded update silently and forces the app to relaunch', () => {
+    const updater = new FakeUpdater();
+    const updates = new UpdateController(updater);
+    updater.emit('update-downloaded', { version: '0.9.1' });
+
+    expect(updates.install()).toBe(true);
+    expect(updater.quitAndInstall).toHaveBeenCalledWith(true, true);
   });
 });

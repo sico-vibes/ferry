@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MessageChannel } from 'node:worker_threads';
 import { createMockFerryClient } from '../src/index.js';
 import {
   createHybridClient,
+  createRendererFerryClient,
   createMessagePortTransport,
   createRpcFerryClient,
   RpcError,
@@ -48,6 +49,85 @@ runFerryClientContract('HybridClient all-mock', () => {
 });
 
 describe('RPC client', () => {
+  it('keeps Zen CLI verification pending through its bounded generation window', async () => {
+    vi.useFakeTimers();
+    const fake = fakeTransport();
+    const client = createRpcFerryClient(fake.transport);
+    try {
+      const hello = fake.requests[0] as { id: number };
+      fake.receive({ jsonrpc: '2.0', id: hello.id, result: { implementedMethods: [] } });
+      await client.hello;
+      let settled = false;
+      const verification = client.providers.verifyZenCli('opencode/big-pickle').then((result) => {
+        settled = true;
+        return result;
+      });
+      const call = fake.requests.at(-1) as { id: number };
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(settled).toBe(false);
+      fake.receive({
+        jsonrpc: '2.0',
+        id: call.id,
+        result: { ok: true, modelRef: 'opencode/big-pickle', message: 'Verified.' },
+      });
+      await expect(verification).resolves.toMatchObject({ ok: true });
+      const detection = client.providers.zenCliStatus();
+      const detectionCall = fake.requests.at(-1) as { id: number };
+      await vi.advanceTimersByTimeAsync(16_000);
+      fake.receive({ jsonrpc: '2.0', id: detectionCall.id, result: { available: false } });
+      await expect(detection).resolves.toMatchObject({ available: false });
+    } finally {
+      client.close();
+      vi.useRealTimers();
+    }
+  });
+  it('allows time for browser OAuth while keeping the normal request timeout', async () => {
+    vi.useFakeTimers();
+    const fake = fakeTransport();
+    const client = createRpcFerryClient(fake.transport);
+    try {
+      const hello = fake.requests[0] as { id: number };
+      fake.receive({ jsonrpc: '2.0', id: hello.id, result: { implementedMethods: [] } });
+      await client.hello;
+      let settled = false;
+      const login = client.oauth.login('anthropic').then(() => {
+        settled = true;
+      });
+      const call = fake.requests.at(-1) as { id: number };
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(settled).toBe(false);
+      fake.receive({ jsonrpc: '2.0', id: call.id, result: null });
+      await login;
+      const info = client.system.info();
+      const timedOut = expect(info).rejects.toThrow(/timed out/);
+      await vi.advanceTimersByTimeAsync(15_001);
+      await timedOut;
+    } finally {
+      client.close();
+      vi.useRealTimers();
+    }
+  });
+  it('subscribes to routing status and run reports from the real sessions domain', () => {
+    const mock = createMockFerryClient({ behavior: 'test' });
+    const rpc = createMockFerryClient({ behavior: 'test' });
+    const remote = vi.spyOn(rpc, 'on');
+    const local = vi.spyOn(mock, 'on');
+    const hybrid = createHybridClient(mock, rpc, ['sessions']);
+    const disposers = [
+      hybrid.on('agent.event', vi.fn()),
+      hybrid.on('run.completed', vi.fn()),
+      hybrid.on('routing.explain', vi.fn()),
+    ];
+    expect(remote.mock.calls.map(([event]) => event)).toEqual([
+      'agent.event',
+      'run.completed',
+      'routing.explain',
+    ]);
+    expect(local).not.toHaveBeenCalled();
+    disposers.forEach((dispose) => {
+      dispose();
+    });
+  });
   it('can be returned from an async bootstrap without thenable assimilation', async () => {
     const mock = createMockFerryClient({ behavior: 'test' });
     const hybrid = createHybridClient(mock, mock, []);
@@ -327,6 +407,31 @@ describe('RPC client', () => {
     expect((await hybrid.workspaces.list()).length).toBeGreaterThan(0);
     hybrid.setRealDomains([]);
     expect(hybrid.getRealDomains()).toEqual([]);
+    rpc.close();
+  });
+
+  it('routes every Electron domain to RPC when saved realDomains are stale', async () => {
+    const mock = createMockFerryClient({ behavior: 'test' });
+    const fake = fakeTransport();
+    const rpc = createRpcFerryClient(fake.transport);
+    const hello = fake.requests[0] as { id: number };
+    fake.receive({
+      jsonrpc: '2.0',
+      id: hello.id,
+      result: {
+        protocol: 'ferry/1',
+        capabilities: [],
+        realDomains: ['cloud'],
+        implementedMethods: ['cloud.setStorageMode'],
+      },
+    });
+    await rpc.hello;
+    const renderer = createRendererFerryClient(mock, rpc, true, ['settings']);
+    const pending = renderer.cloud.setStorageMode({ mode: 'cloud' });
+    const call = fake.requests.at(-1) as { id: number; method: string; params: unknown[] };
+    expect(call).toMatchObject({ method: 'cloud.setStorageMode', params: [{ mode: 'cloud' }] });
+    fake.receive({ jsonrpc: '2.0', id: call.id, result: { mode: 'cloud', restartRequired: true } });
+    await expect(pending).resolves.toEqual({ mode: 'cloud', restartRequired: true });
     rpc.close();
   });
 });

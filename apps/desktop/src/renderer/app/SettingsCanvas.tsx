@@ -1,13 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { useFerryClient } from '../data/client';
-import { listAllModels } from '@ferry/client';
-import { keys, useProfiles, useSettings } from '../data/queries';
+import { keys, useSettings } from '../data/queries';
 import { useToasts } from '../state/toasts';
-import { useUI } from '../state/ui';
+import { settingsSectionGroups, settingsSections, useUI } from '../state/ui';
+import { InstalledCliConnections } from './InstalledCliConnections';
 import {
-  Checkbox,
   Dialog,
   FerryMark,
   UiV2,
@@ -17,40 +16,91 @@ import {
   Slider,
   Switch,
   PageHeader,
+  SkeletonRows,
+  SkeletonStat,
 } from '@ferry/ui';
 import { FERRY_DOMAINS } from '@ferry/shared';
 import {
   ProviderRequestOverridesSchema,
   type LogicalModelMapping,
-  type Profile,
   type Provider,
-  type StepKind,
-  type Tier,
 } from '@ferry/shared';
 import type { RoutingSettings } from '@ferry/shared';
 import type { UpdateSnapshot } from '../../main/update-state.js';
-import { Eye, EyeOff, Info, KeyRound, PlugZap } from 'lucide-react';
+import type { ShellPreferences } from '../../main/desktop-shell.js';
+import {
+  Bell,
+  Plug,
+  AlertTriangle,
+  Cloud,
+  Eye,
+  EyeOff,
+  Gauge,
+  Info,
+  Keyboard,
+  KeyRound,
+  Layers,
+  LockKeyhole,
+  Network,
+  Plus,
+  Route,
+  Search,
+  ShieldCheck,
+  SlidersHorizontal,
+  Workflow,
+  X,
+  type LucideIcon,
+} from 'lucide-react';
 import { ProviderKeyDialog } from './ProviderKeyDialog';
-import { ProviderStatusBadge } from './ProviderStatusBadge';
+import { shortcutLabels } from './KeyboardShortcutsDialog';
+import { ProfilesSettings } from './ProfilesSettings';
+import { ProvidersTable } from './ProvidersTable';
 import { OAuthProviderRows } from './OAuthProviderRows';
+import { CloudSettings } from './CloudSettings';
+import { ConfirmDialog } from './ConfirmDialog';
+import { DiagnosticsPanel } from './DiagnosticsPanel';
+import { OPTIMIZATION_PRESETS, optimizationPreset } from '@ferry/shared';
+import { parseKeybindings } from '@ferry/config/keybindings';
 import { saveKeybindings, useKeybindings } from '../state/keybindings';
 import type { SettingsSection } from '../state/ui.types';
-const stepKinds: StepKind[] = ['plan', 'edit', 'search', 'summarize', 'review', 'long_context'];
-const settingsSections: SettingsSection[] = [
-  'General',
-  'Profiles',
-  'Providers & keys',
-  'Routing',
-  'Optimizers',
-  'Delegation',
-  'Permissions',
-  'Gateway',
-  'Data & privacy',
-  'Shortcuts',
-  'About',
-];
+const settingsSectionIcons: Record<SettingsSection, LucideIcon> = {
+  General: SlidersHorizontal,
+  Notifications: Bell,
+  Profiles: Layers,
+  'Providers & keys': KeyRound,
+  Routing: Route,
+  Optimizers: Gauge,
+  Delegation: Workflow,
+  Permissions: ShieldCheck,
+  Gateway: Network,
+  Integrations: Plug,
+  'Data & privacy': LockKeyhole,
+  'Storage & Cloud': Cloud,
+  Shortcuts: Keyboard,
+  About: Info,
+};
+const settingsSectionKeywords: Record<SettingsSection, string[]> = {
+  General: ['theme', 'dark', 'light', 'font', 'appearance', 'home', 'onboarding', 'layout'],
+  Notifications: ['notification', 'notify', 'tray', 'close', 'minimize', 'background', 'quit'],
+  Profiles: ['profile', 'auto-free', 'fallback', 'caps', 'planner', 'editor', 'tier'],
+  'Providers & keys': ['provider', 'key', 'api key', 'oauth', 'subscription', 'trial', 'login'],
+  Routing: ['routing', 'spending', 'caps', 'sticky', 'quota', 'mapping', 'override'],
+  Optimizers: ['optimizer', 'terse', 'tokens', 'context', 'compression', 'rtk'],
+  Delegation: ['delegation', 'codex', 'opencode', 'claude', 'agent', 'lane'],
+  Permissions: ['permission', 'approval', 'rules', 'auto-edit'],
+  Integrations: ['mcp', 'servers', 'workflows', 'skills'],
+  Gateway: ['gateway', 'api', 'port', 'lan', 'openai', 'anthropic'],
+  'Data & privacy': ['data', 'privacy', 'logs', 'retention'],
+  'Storage & Cloud': ['storage', 'cloud', 'sync', 'account', 'capture'],
+  Shortcuts: ['shortcut', 'keybinding', 'keyboard'],
+  About: ['about', 'version', 'update', 'license', 'notices'],
+};
 const settingsPageCopy: Record<string, { title: string; description: string }> = {
   General: { title: 'General', description: 'Set the way Ferry looks and behaves.' },
+  Notifications: {
+    title: 'Notifications',
+    description: 'Choose when Ferry tells you about chats and what closing the window does.',
+  },
   Profiles: {
     title: 'Profiles',
     description: 'Choose the models and limits Ferry uses for each kind of work.',
@@ -81,15 +131,11 @@ const settingsPageCopy: Record<string, { title: string; description: string }> =
     title: 'Data & privacy',
     description: 'Review local storage and provider data handling.',
   },
+  'Storage & Cloud': {
+    title: 'Storage & Cloud',
+    description: 'Choose where Ferry stores data and manage cloud sync.',
+  },
   About: { title: 'About', description: 'Ferry version and project information.' },
-};
-const stepLabels: Record<StepKind, string> = {
-  plan: 'Plan',
-  edit: 'Edit',
-  search: 'Search',
-  summarize: 'Summarize',
-  review: 'Review',
-  long_context: 'Long context',
 };
 const routingRows: {
   key: keyof Pick<
@@ -159,19 +205,6 @@ const routingRows: {
   },
 ];
 
-function isPermissionRule(
-  value: unknown,
-): value is { effect: string; pattern: string; tool: string } {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const rule = value as Record<string, unknown>;
-  return (
-    typeof rule.effect === 'string' &&
-    ['allow', 'ask', 'deny'].includes(rule.effect) &&
-    typeof rule.pattern === 'string' &&
-    typeof rule.tool === 'string'
-  );
-}
-
 function SettingsInput({
   label,
   value,
@@ -181,6 +214,7 @@ function SettingsInput({
   masked = false,
   placeholder,
   type = 'text',
+  hideLabel = false,
 }: {
   label: string;
   value: string;
@@ -190,11 +224,12 @@ function SettingsInput({
   masked?: boolean;
   placeholder?: string;
   type?: string;
+  hideLabel?: boolean;
 }) {
   const [shown, setShown] = useState(false);
   return (
     <label className="v2-settings-field">
-      <span>{label}</span>
+      {!hideLabel && <span>{label}</span>}
       <span className="v2-settings-input-wrap">
         <UiV2.Input
           type={masked && !shown ? 'password' : type}
@@ -203,6 +238,7 @@ function SettingsInput({
           onChange={(event) => {
             onChange(event.target.value);
           }}
+          aria-label={label}
           aria-invalid={Boolean(error)}
         />
         {masked && (
@@ -235,38 +271,39 @@ export function SettingsCanvas() {
   const [keybindingsDraft, setKeybindingsDraft] = useState(keybindings.content);
   const [keybindingsSaved, setKeybindingsSaved] = useState(false);
   const [keybindingsSaveError, setKeybindingsSaveError] = useState<string | null>(null);
+  const [shortcutQuery, setShortcutQuery] = useState('');
+  const [optimizationAdvanced, setOptimizationAdvanced] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [actionError, setActionError] = useState('');
+  const [pendingActions, setPendingActions] = useState<string[]>([]);
+  const actionLocks = useRef(new Set<string>());
+  const keybindingValidation = (() => {
+    try {
+      return parseKeybindings(JSON.parse(keybindingsDraft) as unknown).errors;
+    } catch (error) {
+      return [error instanceof Error ? error.message : 'Invalid JSON'];
+    }
+  })();
   useEffect(() => {
     setKeybindingsDraft(keybindings.content);
   }, [keybindings.content]);
   const section = useUI((state) => state.settingsSection);
+  const contentRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (contentRef.current) contentRef.current.scrollTop = 0;
+  }, [section]);
+  const [sectionQuery, setSectionQuery] = useState('');
   const [confirm, setConfirm] = useState('');
   const [confirmAction, setConfirmAction] = useState<(() => void | Promise<void>) | null>(null);
+  const [confirmDescription, setConfirmDescription] = useState(
+    'Review this change before confirming.',
+  );
+  const [confirmDestructive, setConfirmDestructive] = useState(false);
   const [keyProvider, setKeyProvider] = useState<(typeof providers)[number] | null>(null);
   const [addMcp, setAddMcp] = useState(false);
   const [mcpName, setMcpName] = useState('');
   const [mcpAddress, setMcpAddress] = useState('');
-  const [gatewayName, setGatewayName] = useState('');
-  const [gatewayProfile, setGatewayProfile] = useState('auto-free');
-  const [gatewaySecret, setGatewaySecret] = useState('');
-  const [gatewayKeyDrafts, setGatewayKeyDrafts] = useState<
-    Record<
-      string,
-      {
-        allowedModels: string;
-        rateLimit: string;
-        tokenLimitPerMinute: string;
-        tokenLimitPerDay: string;
-        concurrencyLimit: string;
-        profile: string;
-      }
-    >
-  >({});
-  const [benchmarkMode, setBenchmarkMode] = useState(
-    () => localStorage.getItem('ferry.benchmarkMode') === 'true',
-  );
-  const [logRetention, setLogRetention] = useState(
-    () => localStorage.getItem('ferry.logRetention') ?? '30',
-  );
   const [updateState, setUpdateState] = useState<UpdateSnapshot>({
     status: 'idle',
     version: null,
@@ -289,6 +326,10 @@ export function SettingsCanvas() {
     };
   }, [section]);
   const { data: settingsData } = useSettings();
+  const { data: cloudStatus } = useQuery({
+    queryKey: ['cloud-status'],
+    queryFn: () => client.cloud.status(),
+  });
   const [pendingBySection, setPendingBySection] = useState<
     Partial<Record<SettingsSection, Parameters<typeof client.settings.update>[0]>>
   >({});
@@ -306,32 +347,35 @@ export function SettingsCanvas() {
         developer: { ...settingsData.developer, ...pendingSettings?.developer },
       }
     : undefined;
-  const { data: profiles = [] } = useProfiles();
-  const { data: providers = [] } = useQuery({
+  const { data: providers = [], isPending: providersPending } = useQuery({
     queryKey: ['providers'],
     queryFn: () => client.providers.list(),
   });
-  const { data: oauthProviders = [] } = useQuery({
+  const {
+    data: oauthProviders = [],
+    isPending: oauthProvidersPending,
+    error: oauthError,
+    refetch: refetchOAuth,
+  } = useQuery({
     queryKey: ['oauth-providers'],
     queryFn: () => client.oauth.list(),
   });
-  const { data: models = [] } = useQuery({
-    queryKey: ['models'],
-    queryFn: () => listAllModels(client),
-  });
-  const { data: lanes = [] } = useQuery({
+  const { data: lanes = [], isPending: lanesPending } = useQuery({
     queryKey: ['lanes'],
     queryFn: () => client.delegation.lanes(),
   });
-  const { data: acpAgents = [] } = useQuery({
+  const { data: acpAgents = [], isPending: acpAgentsPending } = useQuery({
     queryKey: ['delegation', 'detected-agents'],
     queryFn: () => client.delegation.detectAgents(),
   });
-  const { data: skills = [] } = useQuery({
+  const { data: skills = [], isPending: skillsPending } = useQuery({
     queryKey: ['skills'],
     queryFn: () => client.skills.list(),
   });
-  const { data: mcps = [] } = useQuery({ queryKey: keys.mcp, queryFn: () => client.mcp.list() });
+  const { data: mcps = [], isPending: mcpsPending } = useQuery({
+    queryKey: keys.mcp,
+    queryFn: () => client.mcp.list(),
+  });
   const { data: optimizerStats } = useQuery({
     queryKey: ['optimizer-stats'],
     queryFn: () => client.optimizer.stats(),
@@ -346,49 +390,38 @@ export function SettingsCanvas() {
     queryFn: () => client.gateway.settings(),
     enabled: section === 'Gateway',
   });
-  const gatewayKeysQuery = useQuery({
-    queryKey: ['gateway-keys'],
-    queryFn: () => client.gateway.listKeys(),
-    enabled: section === 'Gateway',
-  });
   const gateway = gatewayQuery.data;
   const gatewayStatus = gateway?.status;
   const gatewayPort = gateway?.port ?? 11435;
-  const gatewayHost = gatewayStatus?.url ?? `http://127.0.0.1:${String(gatewayPort)}`;
   const updateGateway = async (
     patch: Partial<{ enabled: boolean; port: number; allowLan: boolean }>,
   ) => {
     if (!gateway) return;
     const enablingLan = patch.allowLan === true && !gateway.allowLan;
-    if (
-      enablingLan &&
-      !window.confirm(
-        'Allow other devices on your local network to connect to Ferry? Only continue on a trusted network.',
-      )
-    )
+    if (enablingLan) {
+      setConfirm('Allow local network access?');
+      setConfirmDescription('Other devices on this network will be able to connect to Ferry.');
+      setConfirmDestructive(false);
+      setConfirmAction(() => async () => {
+        await client.gateway.setSettings({
+          enabled: gateway.enabled,
+          port: gateway.port,
+          allowLan: gateway.allowLan,
+          ...patch,
+          confirmLan: true,
+        });
+        await cache.invalidateQueries({ queryKey: ['gateway-settings'] });
+      });
       return;
+    }
     await client.gateway.setSettings({
       enabled: gateway.enabled,
       port: gateway.port,
       allowLan: gateway.allowLan,
       ...patch,
-      ...(enablingLan ? { confirmLan: true } : {}),
     });
     await cache.invalidateQueries({ queryKey: ['gateway-settings'] });
   };
-  const createGatewayKey = async () => {
-    if (!gatewayName.trim()) return;
-    const created = await client.gateway.createKey({
-      name: gatewayName.trim(),
-      profile: gatewayProfile,
-    });
-    setGatewaySecret(created.secret);
-    setGatewayName('');
-    await cache.invalidateQueries({ queryKey: ['gateway-keys'] });
-  };
-  const [profileDraft, setProfileDraft] = useState<Profile | null>(null);
-  const fallbackChain = profileDraft?.fallbackChain ?? [];
-  const [chainDragIndex, setChainDragIndex] = useState<number | null>(null);
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
   const testProvider = async (provider: (typeof providers)[number]) => {
     setTestingProvider(provider.id);
@@ -442,7 +475,9 @@ export function SettingsCanvas() {
     return Promise.resolve();
   };
   const saveSettings = async () => {
-    if (!pendingSettings) return;
+    if (!pendingSettings || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
     try {
       await client.settings.update(pendingSettings);
       await cache.invalidateQueries({ queryKey: keys.settings });
@@ -453,6 +488,11 @@ export function SettingsCanvas() {
       });
       setSaveFeedback((current) => ({ ...current, [section]: { kind: 'saved' } }));
     } catch (error) {
+      setPendingBySection((current) => {
+        const next = { ...current };
+        Reflect.deleteProperty(next, section);
+        return next;
+      });
       setSaveFeedback((current) => ({
         ...current,
         [section]: {
@@ -460,38 +500,9 @@ export function SettingsCanvas() {
           message: error instanceof Error ? error.message : String(error),
         },
       }));
-    }
-  };
-  const mutateProfile = <K extends keyof Profile>(key: K, value: Profile[K]) => {
-    setSaveFeedback((current) => {
-      const next = { ...current };
-      Reflect.deleteProperty(next, 'Profiles');
-      return next;
-    });
-    setProfileDraft((current) => (current ? { ...current, [key]: value } : current));
-  };
-  const openProfile = (profile: Profile) => {
-    setSaveFeedback((current) => {
-      const next = { ...current };
-      Reflect.deleteProperty(next, 'Profiles');
-      return next;
-    });
-    setProfileDraft(structuredClone(profile));
-  };
-  const saveProfile = async () => {
-    if (!profileDraft) return;
-    try {
-      await client.profiles.save(profileDraft);
-      await cache.invalidateQueries({ queryKey: keys.profiles });
-      setSaveFeedback((current) => ({ ...current, Profiles: { kind: 'saved' } }));
-    } catch (error) {
-      setSaveFeedback((current) => ({
-        ...current,
-        Profiles: {
-          kind: 'error',
-          message: error instanceof Error ? error.message : String(error),
-        },
-      }));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   };
   const toggleOptimizer = (
@@ -500,15 +511,51 @@ export function SettingsCanvas() {
     if (settings)
       void update({ optimizers: { ...settings.optimizers, [key]: !settings.optimizers[key] } });
   };
-  const toggleSkill = async (id: (typeof skills)[number]['id'], enabled: boolean) => {
-    await client.skills.setEnabled(id, enabled);
-    await cache.invalidateQueries({ queryKey: ['skills'] });
+  const runAction = async (
+    id: string,
+    action: () => Promise<unknown>,
+    query: readonly unknown[],
+  ) => {
+    if (actionLocks.current.has(id)) return;
+    actionLocks.current.add(id);
+    setPendingActions([...actionLocks.current]);
+    setActionError('');
+    try {
+      await action();
+      await cache.invalidateQueries({ queryKey: query });
+    } catch (cause) {
+      setActionError(
+        cause instanceof Error ? cause.message : 'Could not change this setting. Retry.',
+      );
+    } finally {
+      actionLocks.current.delete(id);
+      setPendingActions([...actionLocks.current]);
+    }
   };
-  const toggleMcp = async (id: (typeof mcps)[number]['id'], enabled: boolean) => {
-    await client.mcp.setEnabled(id, enabled);
-    await cache.invalidateQueries({ queryKey: keys.mcp });
-  };
+  const toggleSkill = (id: (typeof skills)[number]['id'], enabled: boolean) =>
+    runAction(id, () => client.skills.setEnabled(id, enabled), ['skills']);
+  const toggleMcp = (id: (typeof mcps)[number]['id'], enabled: boolean) =>
+    runAction(id, () => client.mcp.setEnabled(id, enabled), keys.mcp);
   const body = () => {
+    if (
+      !settings &&
+      ![
+        'Profiles',
+        'Providers & keys',
+        'Integrations',
+        'Delegation',
+        'Gateway',
+        'Storage & Cloud',
+        'About',
+        'Notifications',
+      ].includes(section)
+    )
+      return (
+        <Group title={section}>
+          <SkeletonRows rows={5} />
+        </Group>
+      );
+
     if (section === 'General' || section === 'Shortcuts')
       return (
         <>
@@ -537,8 +584,41 @@ export function SettingsCanvas() {
                   }
                   options={[
                     { value: 'auto', label: 'Auto' },
-                    { value: 'hero', label: 'Always show hero' },
+                    { value: 'hero', label: 'Hero' },
                     { value: 'compact', label: 'Compact' },
+                  ]}
+                />
+              </SettingRow>
+              <SettingRow
+                title="Transcript width"
+                helper="Maximum width of the chat transcript and composer."
+              >
+                <SegmentedControl
+                  label="Transcript width"
+                  value={transcriptWidth}
+                  onValueChange={(value) => {
+                    useUI.getState().setTranscriptWidth(value as typeof transcriptWidth);
+                  }}
+                  options={[
+                    { value: 'narrow', label: 'Narrow' },
+                    { value: 'medium', label: 'Medium' },
+                    { value: 'wide', label: 'Wide' },
+                  ]}
+                />
+              </SettingRow>
+              <SettingRow
+                title="Motion"
+                helper="Reduce animation in streaming replies and other interface elements."
+              >
+                <SegmentedControl
+                  label="Motion"
+                  value={motion}
+                  onValueChange={(value) => {
+                    useUI.getState().setMotion(value as typeof motion);
+                  }}
+                  options={[
+                    { value: 'system', label: 'System' },
+                    { value: 'reduced', label: 'Reduced' },
                   ]}
                 />
               </SettingRow>
@@ -555,10 +635,28 @@ export function SettingsCanvas() {
                   <span>{(settings?.fontScale ?? 1).toFixed(2)}×</span>
                 </div>
               </SettingRow>
+              <SettingRow title="Layout" helper="Reset sidebar and panel sizes">
+                <UiV2.Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setConfirm('Reset layout?');
+                    setConfirmDescription(
+                      'This restores the sidebar and panel sizes to their defaults.',
+                    );
+                    setConfirmDestructive(false);
+                    setConfirmAction(() => () => {
+                      useUI.getState().resetLayout();
+                    });
+                  }}
+                >
+                  Reset layout
+                </UiV2.Button>{' '}
+              </SettingRow>
               <SettingRow title="First run" helper="Review the provider and workspace setup again.">
                 <UiV2.Button
                   size="sm"
-                  variant="ghost"
+                  variant="outline"
                   onClick={() => {
                     localStorage.removeItem('ferry.onboardingStep');
                     void client.settings
@@ -572,662 +670,151 @@ export function SettingsCanvas() {
               </SettingRow>
             </Group>
           )}
-          <Group title="Keyboard shortcuts">
-            <p className="muted">
-              Edit keybindings.json in Ferry's config folder. Changes reload automatically.
-            </p>
-            {keybindings.errors.map((error) => (
-              <p className="text-meta text-warn" key={error}>
-                {error}
-              </p>
-            ))}
-            <label className="grid gap-2 text-label" htmlFor="keybindings-json">
-              keybindings.json
-            </label>
-            <textarea
-              id="keybindings-json"
-              className="w-full min-h-36 rounded-control border border-line bg-panel p-3 font-mono text-meta text-text-1"
-              value={keybindingsDraft}
-              onChange={(event) => {
-                setKeybindingsDraft(event.target.value);
-                setKeybindingsSaved(false);
-                setKeybindingsSaveError(null);
-              }}
-            />
-            {keybindingsDraft !== keybindings.content && (
-              <UiV2.Button
-                size="sm"
-                onClick={() => {
-                  saveKeybindings(keybindingsDraft)
-                    .then((errors) => {
-                      if (errors.length) setKeybindingsSaveError(errors.join('; '));
-                      else setKeybindingsSaved(true);
-                    })
-                    .catch((error: unknown) => {
-                      setKeybindingsSaveError(
-                        error instanceof Error ? error.message : String(error),
-                      );
-                    });
-                }}
-              >
-                Save changes
-              </UiV2.Button>
-            )}
-            {keybindingsSaved && (
-              <span aria-label="Saved" className="v2-settings-save-success" role="status">
-                Saved
-              </span>
-            )}
-            {keybindingsSaveError && (
-              <span className="v2-settings-save-error" role="alert">
-                Could not save: {keybindingsSaveError}
-              </span>
-            )}
-          </Group>
+          {section === 'Shortcuts' && (
+            <>
+              <SettingsInput
+                label="Search shortcuts"
+                value={shortcutQuery}
+                onChange={setShortcutQuery}
+                placeholder="Search commands or keys"
+              />
+              {[
+                ['Chats', ['chat.new', 'search.open', 'tab.close', 'tab.next']],
+                [
+                  'Navigation',
+                  [
+                    'sidebar.toggle',
+                    'panel.toggle',
+                    'terminal.toggle',
+                    'palette.open',
+                    'shortcuts.open',
+                    'settings.open',
+                  ],
+                ],
+                ['Files and projects', ['folder.open', 'files.search']],
+                [
+                  'Custom commands',
+                  keybindings.bindings
+                    .map((binding) => binding.command)
+                    .filter((command) => !Object.hasOwn(shortcutLabels, command)),
+                ],
+              ]
+                .filter(([, commands]) => commands?.length)
+                .map(([area, commands]) => (
+                  <Group title={String(area)} key={String(area)}>
+                    {keybindings.bindings
+                      .filter(
+                        (binding) =>
+                          commands?.includes(binding.command) &&
+                          `${shortcutLabels[binding.command] ?? binding.command} ${binding.key}`
+                            .toLowerCase()
+                            .includes(shortcutQuery.toLowerCase()),
+                      )
+                      .map((binding) => (
+                        <div className="setting-row" key={binding.command}>
+                          <strong>{shortcutLabels[binding.command] ?? binding.command}</strong>
+                          <UiV2.Kbd>{binding.key}</UiV2.Kbd>
+                        </div>
+                      ))}
+                  </Group>
+                ))}
+              <Group title="Custom keybindings">
+                <p className="muted">
+                  Edit keybindings.json in Ferry's config folder. Changes reload automatically.
+                </p>
+                {keybindingValidation.map((error) => (
+                  <p className="text-meta text-warn" key={error}>
+                    {error}
+                  </p>
+                ))}
+                <label className="grid gap-2 text-label" htmlFor="keybindings-json">
+                  keybindings.json
+                </label>
+                <textarea
+                  id="keybindings-json"
+                  className="w-full min-h-[200px] rounded-control border border-line bg-panel p-3 font-mono text-meta text-text-1"
+                  value={keybindingsDraft}
+                  onChange={(event) => {
+                    setKeybindingsDraft(event.target.value);
+                    setKeybindingsSaved(false);
+                    setKeybindingsSaveError(null);
+                  }}
+                />
+                {keybindingsDraft !== keybindings.content && (
+                  <UiV2.Button
+                    size="sm"
+                    disabled={saving || keybindingValidation.length > 0}
+                    onClick={() => {
+                      if (savingRef.current) return;
+                      savingRef.current = true;
+                      setSaving(true);
+                      saveKeybindings(keybindingsDraft)
+                        .then((errors) => {
+                          if (errors.length) setKeybindingsSaveError(errors.join('; '));
+                          else setKeybindingsSaved(true);
+                        })
+                        .catch((error: unknown) => {
+                          setKeybindingsSaveError(
+                            error instanceof Error ? error.message : String(error),
+                          );
+                        })
+                        .finally(() => {
+                          savingRef.current = false;
+                          setSaving(false);
+                        });
+                    }}
+                  >
+                    Save changes
+                  </UiV2.Button>
+                )}
+                {keybindingsSaved && (
+                  <span aria-label="Saved" className="v2-settings-save-success" role="status">
+                    Saved
+                  </span>
+                )}
+                {keybindingsSaveError && (
+                  <span className="v2-settings-save-error" role="alert">
+                    Could not save: {keybindingsSaveError}
+                  </span>
+                )}
+              </Group>{' '}
+            </>
+          )}
         </>
       );
-    if (section === 'Profiles')
-      return (
-        <div className="profile-settings">
-          <div className="profile-list">
-            {profiles.map((profile) => (
-              <button
-                key={profile.id}
-                className={`profile-option ${profileDraft?.id === profile.id ? 'is-active' : ''}`}
-                onClick={() => {
-                  openProfile(profile);
-                }}
-              >
-                <span>
-                  {profile.name}
-                  {profile.pinned ? <small className="profile-pin">Pinned</small> : null}
-                </span>
-                <small>{profile.description}</small>
-              </button>
-            ))}
-            <UiV2.Button
-              size="sm"
-              onClick={() => {
-                const source = profiles[0];
-                if (!source) return;
-                const clone = {
-                  ...structuredClone(source),
-                  id: `profile_custom_${String(Date.now())}` as Profile['id'],
-                  name: 'New profile',
-                  builtin: false,
-                  pinned: false,
-                };
-                setProfileDraft(clone);
-              }}
-            >
-              New profile
-            </UiV2.Button>
-          </div>
-          {profileDraft ? (
-            <div className="profile-editor">
-              <div className="group-title">
-                <div>
-                  <h2>{profileDraft.name}</h2>
-                  <p>Edit routing and spending limits.</p>
-                </div>
-                <div className="button-row">
-                  <UiV2.Button
-                    size="sm"
-                    onClick={() => {
-                      const clone = {
-                        ...structuredClone(profileDraft),
-                        id: `profile_copy_${String(Date.now())}` as Profile['id'],
-                        name: `${profileDraft.name} copy`,
-                        builtin: false,
-                        pinned: false,
-                      };
-                      setProfileDraft(clone);
-                    }}
-                  >
-                    Duplicate
-                  </UiV2.Button>
-                  <UiV2.Button
-                    size="sm"
-                    disabled={profileDraft.builtin}
-                    onClick={() => {
-                      setConfirm(`Delete ${profileDraft.name}?`);
-                      setConfirmAction(
-                        () => () =>
-                          void client.profiles.remove(profileDraft.id).then(async () => {
-                            await cache.invalidateQueries({ queryKey: keys.profiles });
-                            setProfileDraft(null);
-                          }),
-                      );
-                    }}
-                  >
-                    Delete
-                  </UiV2.Button>
-                  {(!profiles.find((item) => item.id === profileDraft.id) ||
-                    JSON.stringify(profileDraft) !==
-                      JSON.stringify(profiles.find((item) => item.id === profileDraft.id))) && (
-                    <UiV2.Button size="sm" variant="default" onClick={() => void saveProfile()}>
-                      Save changes
-                    </UiV2.Button>
-                  )}
-                  {saveFeedback.Profiles?.kind === 'saved' && (
-                    <span aria-label="Saved" className="v2-settings-save-success" role="status">
-                      Saved
-                    </span>
-                  )}
-                  {saveFeedback.Profiles?.kind === 'error' && (
-                    <span className="v2-settings-save-error" role="alert">
-                      Could not save: {saveFeedback.Profiles.message}
-                    </span>
-                  )}
-                </div>
-              </div>
-              <div className="form-grid">
-                <SettingsInput
-                  label="Name"
-                  value={profileDraft.name}
-                  onChange={(value) => {
-                    mutateProfile('name', value);
-                  }}
-                />
-                <Select
-                  label="Icon"
-                  value={profileDraft.icon}
-                  onValueChange={(value) => {
-                    mutateProfile('icon', value);
-                  }}
-                  options={['lightbulb', 'sparkles', 'zap', 'book-open', 'code', 'brain'].map(
-                    (value) => ({ value, label: value }),
-                  )}
-                />
-                <SettingsInput
-                  label="Description"
-                  value={profileDraft.description}
-                  onChange={(value) => {
-                    mutateProfile('description', value);
-                  }}
-                />
-                <Select
-                  label="Account affinity"
-                  value={profileDraft.affinityMode}
-                  onValueChange={(value) => {
-                    mutateProfile('affinityMode', value as Profile['affinityMode']);
-                  }}
-                  options={[
-                    { value: 'soft', label: 'Soft, switch after failure' },
-                    { value: 'strict', label: 'Strict, keep this account' },
-                  ]}
-                />
-              </div>
-              <h3>Planner/editor split</h3>
-              <SettingRow
-                title="Separate planning and editing"
-                helper="A planner writes a file-by-file edit plan. An editor applies it with its own tool format."
-              >
-                <Switch
-                  label="Planner/editor split"
-                  checked={profileDraft.roles.enabled}
-                  onCheckedChange={(enabled) => {
-                    mutateProfile('roles', { ...profileDraft.roles, enabled });
-                  }}
-                />
-              </SettingRow>
-              {profileDraft.roles.enabled && (
-                <div className="form-grid">
-                  {(['plannerModelRef', 'editorModelRef'] as const).map((key) => (
-                    <Select
-                      key={key}
-                      label={key === 'plannerModelRef' ? 'Planner model' : 'Editor model'}
-                      value={profileDraft.roles[key] ?? 'auto'}
-                      onValueChange={(value) => {
-                        mutateProfile('roles', {
-                          ...profileDraft.roles,
-                          [key]: value === 'auto' ? null : value,
-                        });
-                      }}
-                      options={[
-                        { value: 'auto', label: 'Auto' },
-                        ...models.map((model) => ({ value: model.ref, label: model.name })),
-                      ]}
-                    />
-                  ))}
-                </div>
-              )}
-              <h3>Fallback order</h3>
-              <p className="muted">
-                Drag providers to reorder them. Ferry uses the first live, tool-capable model and
-                then tries scored eligible models.
-              </p>
-              {profileDraft.fallbackChain === undefined ? (
-                <UiV2.Button
-                  size="sm"
-                  onClick={() => {
-                    mutateProfile('fallbackChain', []);
-                  }}
-                >
-                  Add fallback order
-                </UiV2.Button>
-              ) : (
-                <>
-                  <div className="profile-chain-list">
-                    {profileDraft.fallbackChain.map((entry, index) => (
-                      <div
-                        key={`${entry.provider}-${String(index)}`}
-                        className="profile-chain-row"
-                        draggable
-                        onDragStart={() => {
-                          setChainDragIndex(index);
-                        }}
-                        onDragOver={(event) => {
-                          event.preventDefault();
-                        }}
-                        onDrop={() => {
-                          if (chainDragIndex === null || chainDragIndex === index) return;
-                          const next = [...fallbackChain];
-                          const [moved] = next.splice(chainDragIndex, 1);
-                          if (moved) next.splice(index, 0, moved);
-                          mutateProfile('fallbackChain', next);
-                          setChainDragIndex(null);
-                        }}
-                        onDragEnd={() => {
-                          setChainDragIndex(null);
-                        }}
-                      >
-                        <Select
-                          label={`Provider ${String(index + 1)}`}
-                          value={entry.provider}
-                          onValueChange={(value) => {
-                            const next = [...fallbackChain];
-                            next[index] = { ...entry, provider: value as Provider['id'] };
-                            mutateProfile('fallbackChain', next);
-                          }}
-                          options={providers.map((provider) => ({
-                            value: provider.id,
-                            label: provider.name,
-                          }))}
-                        />
-                        <div className="profile-chain-patterns">
-                          {entry.patterns.map((pattern, patternIndex) => (
-                            <div className="button-row" key={`${pattern}-${String(patternIndex)}`}>
-                              <SettingsInput
-                                label={`Model pattern ${String(patternIndex + 1)}`}
-                                value={pattern}
-                                onChange={(value) => {
-                                  const next = [...fallbackChain];
-                                  const patterns = [...entry.patterns];
-                                  patterns[patternIndex] = value;
-                                  next[index] = { ...entry, patterns };
-                                  mutateProfile('fallbackChain', next);
-                                }}
-                              />
-                              <UiV2.Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() => {
-                                  const next = [...fallbackChain];
-                                  next[index] = {
-                                    ...entry,
-                                    patterns: entry.patterns.filter((_, i) => i !== patternIndex),
-                                  };
-                                  mutateProfile('fallbackChain', next);
-                                }}
-                              >
-                                Remove
-                              </UiV2.Button>
-                            </div>
-                          ))}
-                          <UiV2.Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => {
-                              const next = [...fallbackChain];
-                              next[index] = {
-                                ...entry,
-                                patterns: [...entry.patterns, 'new-model-pattern'],
-                              };
-                              mutateProfile('fallbackChain', next);
-                            }}
-                          >
-                            Add model pattern
-                          </UiV2.Button>
-                        </div>
-                        <UiV2.Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => {
-                            mutateProfile(
-                              'fallbackChain',
-                              fallbackChain.filter((_, i) => i !== index),
-                            );
-                          }}
-                        >
-                          Remove provider
-                        </UiV2.Button>
-                      </div>
-                    ))}
-                  </div>
-                  <UiV2.Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      const provider = providers.find(
-                        (item) => !fallbackChain.some((entry) => entry.provider === item.id),
-                      );
-                      if (!provider) return;
-                      mutateProfile('fallbackChain', [
-                        ...fallbackChain,
-                        { provider: provider.id, patterns: ['new-model-pattern'] },
-                      ]);
-                    }}
-                  >
-                    Add provider
-                  </UiV2.Button>
-                </>
-              )}
-              <h3>Allowed providers</h3>
-              <div className="check-grid">
-                {providers.map((provider) => (
-                  <Checkbox
-                    key={provider.id}
-                    label={provider.name}
-                    checked={
-                      profileDraft.allowedProviders === 'all' ||
-                      (profileDraft.allowedProviders === 'all_free' && provider.tag !== 'paid') ||
-                      profileDraft.allowedProviders.includes(provider.id)
-                    }
-                    onCheckedChange={(checked) => {
-                      const current =
-                        profileDraft.allowedProviders === 'all'
-                          ? providers.map((item) => item.id)
-                          : profileDraft.allowedProviders === 'all_free'
-                            ? providers.filter((item) => item.tag !== 'paid').map((item) => item.id)
-                            : profileDraft.allowedProviders;
-                      mutateProfile(
-                        'allowedProviders',
-                        checked
-                          ? [...new Set([...current, provider.id])]
-                          : current.filter((id) => id !== provider.id),
-                      );
-                    }}
-                  />
-                ))}
-              </div>
-              <h3>Tier per step kind</h3>
-              <div className="tier-table">
-                <div className="tier-head">
-                  <span>Step</span>
-                  {(['T1', 'T2', 'T3'] as Tier[]).map((tier) => (
-                    <span key={tier}>{tier}</span>
-                  ))}
-                </div>
-                {stepKinds.map((kind) => (
-                  <div className="tier-row" key={kind}>
-                    <span>{stepLabels[kind]}</span>
-                    {(['T1', 'T2', 'T3'] as Tier[]).map((tier) => (
-                      <Checkbox
-                        key={tier}
-                        label={`${stepLabels[kind]} ${tier}`}
-                        checked={profileDraft.tierByStep[kind].includes(tier)}
-                        onCheckedChange={(checked) => {
-                          mutateProfile('tierByStep', {
-                            ...profileDraft.tierByStep,
-                            [kind]: checked
-                              ? [...profileDraft.tierByStep[kind], tier]
-                              : profileDraft.tierByStep[kind].filter((value) => value !== tier),
-                          });
-                        }}
-                      />
-                    ))}
-                  </div>
-                ))}
-              </div>
-              <SettingRow
-                title="Paid models"
-                helper="Allow paid models when free capacity is unavailable."
-              >
-                <Switch
-                  label="Paid models"
-                  checked={profileDraft.paidAllowed}
-                  onCheckedChange={(value) => {
-                    mutateProfile('paidAllowed', value);
-                  }}
-                />
-              </SettingRow>
-              <SettingRow
-                title="Paid confirmation"
-                helper="Skip the first paid-call prompt only when this profile explicitly pre-authorizes paid models."
-              >
-                <Switch
-                  label="Pre-authorize paid models"
-                  checked={profileDraft.paidConfirmation.preauthorize}
-                  onCheckedChange={(value) => {
-                    mutateProfile('paidConfirmation', {
-                      ...profileDraft.paidConfirmation,
-                      preauthorize: value,
-                    });
-                  }}
-                />
-              </SettingRow>
-              <SettingRow
-                title="Subscription account calls"
-                helper="Ask before using subscription OAuth or CLI account lanes."
-              >
-                <Switch
-                  label="Confirm subscription account calls"
-                  checked={profileDraft.paidConfirmation.confirmSubscriptions}
-                  onCheckedChange={(value) => {
-                    mutateProfile('paidConfirmation', {
-                      ...profileDraft.paidConfirmation,
-                      confirmSubscriptions: value,
-                    });
-                  }}
-                />
-              </SettingRow>
-              <SettingRow
-                title="Trial and credit calls"
-                helper="Ask before using provider trial or credit lanes."
-              >
-                <Switch
-                  label="Confirm trial and credit calls"
-                  checked={profileDraft.paidConfirmation.confirmTrials}
-                  onCheckedChange={(value) => {
-                    mutateProfile('paidConfirmation', {
-                      ...profileDraft.paidConfirmation,
-                      confirmTrials: value,
-                    });
-                  }}
-                />
-              </SettingRow>
-              <div className="form-grid">
-                <SettingsInput
-                  label="Session cap ($)"
-                  value={profileDraft.caps.sessionUsd?.toString() ?? ''}
-                  placeholder="No cap"
-                  onChange={(value) => {
-                    mutateProfile('caps', {
-                      ...profileDraft.caps,
-                      sessionUsd: value ? Number(value) : null,
-                    });
-                  }}
-                />
-                <SettingsInput
-                  label="Daily cap ($)"
-                  value={profileDraft.caps.dailyUsd?.toString() ?? ''}
-                  placeholder="No cap"
-                  onChange={(value) => {
-                    mutateProfile('caps', {
-                      ...profileDraft.caps,
-                      dailyUsd: value ? Number(value) : null,
-                    });
-                  }}
-                />
-                <SettingsInput
-                  label="Monthly cap ($)"
-                  value={profileDraft.caps.monthlyUsd?.toString() ?? ''}
-                  placeholder="No cap"
-                  onChange={(value) => {
-                    mutateProfile('caps', {
-                      ...profileDraft.caps,
-                      monthlyUsd: value ? Number(value) : null,
-                    });
-                  }}
-                />
-              </div>
-              <SettingRow
-                title="Delegation"
-                helper="When Ferry can offer work to another coding agent."
-              >
-                <SegmentedControl
-                  label="Delegation mode"
-                  value={profileDraft.delegationMode}
-                  onValueChange={(value) => {
-                    mutateProfile('delegationMode', value as Profile['delegationMode']);
-                  }}
-                  options={[
-                    { value: 'off', label: 'Off' },
-                    { value: 'suggest', label: 'Suggest' },
-                    { value: 'auto', label: 'Auto' },
-                  ]}
-                />
-              </SettingRow>
-              <h3>Optimizer defaults</h3>
-              <SettingRow
-                title="Terse level"
-                helper="How much routine detail Ferry keeps in responses."
-              >
-                <SegmentedControl
-                  label="Profile terse level"
-                  value={profileDraft.optimizers.terse}
-                  onValueChange={(value) => {
-                    mutateProfile('optimizers', {
-                      ...profileDraft.optimizers,
-                      terse: value as Profile['optimizers']['terse'],
-                    });
-                  }}
-                  options={['off', 'lite', 'full', 'ultra'].map((value) => ({
-                    value,
-                    label: value.charAt(0).toUpperCase() + value.slice(1),
-                  }))}
-                />
-              </SettingRow>
-              {(
-                [
-                  ['toolOutputFilters', 'Tool-output filters'],
-                  ['recoveryHandles', 'Recovery handles'],
-                  ['contextHygiene', 'Context hygiene'],
-                  ['rtk', 'RTK'],
-                ] as const
-              ).map(([key, label]) => (
-                <SettingRow
-                  key={key}
-                  title={label}
-                  helper={`Use ${label.toLowerCase()} by default for this profile.`}
-                >
-                  <Switch
-                    label={label}
-                    checked={profileDraft.optimizers[key]}
-                    onCheckedChange={(value) => {
-                      mutateProfile('optimizers', { ...profileDraft.optimizers, [key]: value });
-                    }}
-                  />
-                </SettingRow>
-              ))}
-            </div>
-          ) : (
-            <div className="empty-card">Select a profile to edit.</div>
-          )}
-        </div>
-      );
+    if (section === 'Profiles') return <ProfilesSettings />;
+    if (section === 'Storage & Cloud') return <CloudSettings />;
+    if (section === 'Notifications') return <NotificationSettings />;
     if (section === 'Providers & keys')
       return (
-        <Group>
-          <p className="muted">
-            Keys are stored locally. Check each provider's terms for data use and limits.
-          </p>
-          <p className="muted">
-            Use keys you own under one provider account, such as separate project keys. Pooling
-            accounts to multiply free tiers may violate provider terms; Ferry does not support it.
-          </p>
-          <div aria-label="Provider keys" className="provider-key-table">
-            {providers.map((provider) => {
-              const statusCode =
-                provider.health === 'cooldown' ||
-                provider.health === 'down' ||
-                provider.health === 'auth_invalid' ||
-                provider.health === 'account_disabled'
-                  ? provider.health
-                  : provider.keyStatus;
-              const toggleApplicable = provider.tag !== 'subscription_oauth';
-              return (
-                <div className="provider-key-row" key={provider.id}>
-                  <div className="provider-key-description">
-                    <div className="provider-key-heading">
-                      <strong title={provider.name}>{provider.name}</strong>
-                      <ProviderStatusBadge
-                        status={statusCode}
-                        cooldownUntil={provider.cooldownUntil}
-                      />
-                    </div>
-                    <small title={provider.termsNote ?? provider.dataUse ?? undefined}>
-                      {provider.termsNote ?? provider.dataUse ?? 'No data use note provided.'}
-                    </small>
-                  </div>
-                  <div className="provider-key-row-actions">
-                    <UiV2.Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        setKeyProvider(provider);
-                      }}
-                    >
-                      <KeyRound aria-hidden="true" size={16} strokeWidth={1.75} />
-                      Manage key
-                    </UiV2.Button>
-                    <UiV2.TooltipProvider>
-                      <UiV2.Tooltip>
-                        <UiV2.TooltipTrigger asChild>
-                          <UiV2.Button
-                            aria-label={`Test ${provider.name}`}
-                            size="icon"
-                            disabled={testingProvider === provider.id || !provider.enabled}
-                            variant="ghost"
-                            onClick={() => void testProvider(provider)}
-                          >
-                            <PlugZap aria-hidden="true" size={16} strokeWidth={1.75} />
-                          </UiV2.Button>
-                        </UiV2.TooltipTrigger>
-                        <UiV2.TooltipContent>
-                          {testingProvider === provider.id ? 'Testing' : `Test ${provider.name}`}
-                        </UiV2.TooltipContent>
-                      </UiV2.Tooltip>
-                    </UiV2.TooltipProvider>
-                    <span
-                      className="provider-key-toggle"
-                      title={
-                        toggleApplicable ? undefined : 'Manage subscription access in Explore.'
-                      }
-                    >
-                      <span className="provider-key-toggle-state text-meta text-text-3">
-                        {provider.enabled ? 'On' : 'Off'}
-                      </span>
-                      <Switch
-                        label={`Enable ${provider.name}`}
-                        checked={provider.enabled}
-                        disabled={!toggleApplicable}
-                        onCheckedChange={(enabled) =>
-                          void client.providers
-                            .setEnabled(provider.id, enabled)
-                            .then(() => cache.invalidateQueries({ queryKey: ['providers'] }))
-                        }
-                      />
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-          <Section title="Subscription logins" className="mt-4">
+        <>
+          <Group title="Provider access">
+            <p className="muted">
+              Keys use your operating system keyring in local mode or your account Vault in existing
+              cloud mode. Use keys you own under one account; pooling accounts to multiply free
+              tiers may violate provider terms.
+            </p>
+            <ProvidersTable
+              loading={providersPending}
+              onManage={setKeyProvider}
+              onTest={(provider) => void testProvider(provider)}
+              onToggle={(provider, enabled) =>
+                void client.providers
+                  .setEnabled(provider.id, enabled)
+                  .then(() => cache.invalidateQueries({ queryKey: ['providers'] }))
+              }
+              providers={providers.filter(
+                (provider) => provider.tag !== 'subscription_oauth' && provider.kind !== 'cli',
+              )}
+              testing={testingProvider}
+            />
+          </Group>
+          <Group title="Subscription logins">
             <OAuthProviderRows
+              loading={oauthProvidersPending}
               providers={oauthProviders}
+              loadError={oauthError ? oauthError.message : null}
+              onRetry={() => void refetchOAuth()}
               onLogin={() => void navigate({ to: '/models' })}
               onLogout={(provider) =>
                 void client.oauth
@@ -1235,60 +822,73 @@ export function SettingsCanvas() {
                   .then(() => cache.invalidateQueries({ queryKey: ['oauth-providers'] }))
               }
             />
-          </Section>
-          {providers.some((provider) => provider.tag === 'trial') && (
-            <>
-              <h3>Trial credits</h3>
-              <p className="muted">
-                Trial providers are excluded from automatic routing until you opt in. Using trial
-                credits can consume a limited balance.
-              </p>
-              {providers
-                .filter((provider) => provider.tag === 'trial')
-                .map((provider) => {
-                  const optedIn =
-                    settings?.routing.trialOptInProviders.includes(provider.id) ?? false;
-                  return (
-                    <SettingRow
-                      key={provider.id}
-                      title={provider.name}
-                      helper="Allow Auto-Free, planner/editor roles, and the gateway to use this provider's trial credits."
-                    >
-                      <Switch
-                        label={`Use trial credits for ${provider.name}`}
-                        checked={optedIn}
-                        onCheckedChange={(enabled) => {
-                          if (!settings) return;
-                          const trialOptInProviders = enabled
-                            ? [...new Set([...settings.routing.trialOptInProviders, provider.id])]
-                            : settings.routing.trialOptInProviders.filter(
-                                (id) => id !== provider.id,
-                              );
-                          void update({
-                            routing: { ...settings.routing, trialOptInProviders },
-                          });
-                        }}
-                      />
-                    </SettingRow>
-                  );
-                })}
-            </>
-          )}
-          <SettingRow
-            title="Allow subscription OAuth models in routing"
-            helper="When off, Auto-Free and Best Available never choose subscription logins. OAuth models remain available for manual selection."
-          >
-            <Switch
-              label="Allow subscription OAuth models in routing"
-              checked={settings?.allowSubscriptionOAuthRouting ?? false}
-              onCheckedChange={(allowSubscriptionOAuthRouting) =>
-                void update({ allowSubscriptionOAuthRouting })
-              }
-            />
-          </SettingRow>
-          <UiV2.Button size="sm" variant="outline" onClick={() => void navigate({ to: '/models' })}>
-            Open Models
-          </UiV2.Button>
+          </Group>
+          <InstalledCliConnections />
+          <Group title="Routing access">
+            {providers.some((provider) => provider.tag === 'trial') && (
+              <>
+                <h3>Trial credits</h3>
+                <p className="muted">
+                  Trial providers are excluded from automatic routing until you opt in. Using trial
+                  credits can consume a limited balance.
+                </p>
+                {providers
+                  .filter((provider) => provider.tag === 'trial')
+                  .map((provider) => {
+                    const optedIn =
+                      settings?.routing.trialOptInProviders.includes(provider.id) ?? false;
+                    return (
+                      <SettingRow
+                        key={provider.id}
+                        title={provider.name}
+                        helper="Allow Auto-Free, planner/editor roles, and the gateway to use this provider's trial credits."
+                      >
+                        <Switch
+                          label={`Use trial credits for ${provider.name}`}
+                          checked={optedIn}
+                          onCheckedChange={(enabled) => {
+                            if (!settings) return;
+                            const trialOptInProviders = enabled
+                              ? [...new Set([...settings.routing.trialOptInProviders, provider.id])]
+                              : settings.routing.trialOptInProviders.filter(
+                                  (id) => id !== provider.id,
+                                );
+                            void update({
+                              routing: { ...settings.routing, trialOptInProviders },
+                            });
+                          }}
+                        />
+                      </SettingRow>
+                    );
+                  })}
+              </>
+            )}
+            <SettingRow
+              title="Allow subscription OAuth models in routing"
+              helper="When off, Auto-Free and Best Available never choose subscription logins. OAuth models remain available for manual selection."
+            >
+              <Switch
+                label="Allow subscription OAuth models in routing"
+                checked={settings?.allowSubscriptionOAuthRouting ?? false}
+                onCheckedChange={(allowSubscriptionOAuthRouting) =>
+                  void update({ allowSubscriptionOAuthRouting })
+                }
+              />
+            </SettingRow>
+            <UiV2.Button
+              size="sm"
+              variant="outline"
+              onClick={() => void navigate({ to: '/models' })}
+            >
+              Open Models
+            </UiV2.Button>
+          </Group>
+        </>
+      );
+    if (section === 'Gateway' && !gateway)
+      return (
+        <Group title="Local API gateway">
+          <SkeletonRows rows={3} />
         </Group>
       );
     if (section === 'Gateway')
@@ -1311,9 +911,10 @@ export function SettingsCanvas() {
             </SettingRow>
             <SettingRow
               title="Port"
-              helper={`Status: ${gatewayStatus?.running ? `Running at ${String(gatewayStatus.url)}` : 'Stopped'}${gatewayStatus?.port && gatewayStatus.port !== gatewayPort ? ` Port ${String(gatewayPort)} was busy; using ${String(gatewayStatus.port)}` : ''}`}
+              helper={`${gatewayStatus?.running ? `Running at ${String(gatewayStatus.url)}` : 'Stopped'}${gatewayStatus?.port && gatewayStatus.port !== gatewayPort ? ` Port ${String(gatewayPort)} was busy; using ${String(gatewayStatus.port)}` : ''}`}
             >
               <SettingsInput
+                hideLabel
                 label="Port"
                 value={String(gatewayPort)}
                 onChange={(value) => {
@@ -1325,7 +926,7 @@ export function SettingsCanvas() {
             </SettingRow>
             <SettingRow
               title="Allow LAN connections"
-              helper="Binds on all network interfaces. Only enable this on a trusted network, and do not share gateway keys."
+              helper="Binds on all network interfaces. Only enable this on a trusted network. Providers’ free tiers are per person; don’t share gateway keys."
             >
               <Switch
                 label="Allow LAN connections"
@@ -1333,367 +934,212 @@ export function SettingsCanvas() {
                 onCheckedChange={(allowLan) => void updateGateway({ allowLan })}
               />
             </SettingRow>
-            <p className="settings-helper">
-              Providers’ free tiers are per person. Don’t share Ferry gateway keys.
-            </p>
           </Group>
-          <Group title="Create a Ferry key">
-            <SettingsInput
-              label="Key name"
-              value={gatewayName}
-              onChange={setGatewayName}
-              placeholder="OpenCode on my laptop"
-            />
-            <Select
-              label="Routing profile"
-              value={gatewayProfile}
-              onValueChange={setGatewayProfile}
-              options={[
-                { value: 'auto-free', label: 'Auto-Free' },
-                { value: 'best', label: 'Best Available' },
-                { value: 'fast', label: 'Fast' },
-                { value: 'long-context', label: 'Long Context' },
-                ...profiles
-                  .filter((profile) => !profile.builtin)
-                  .map((profile) => ({ value: profile.id, label: profile.name })),
-              ]}
-            />
-            <UiV2.Button disabled={!gatewayName.trim()} onClick={() => void createGatewayKey()}>
-              Create key
-            </UiV2.Button>
-          </Group>
-          <Group title="Gateway keys">
-            {(gatewayKeysQuery.data ?? []).map((key) => (
-              <div className="settings-row" key={key.id}>
-                <div>
-                  {(() => {
-                    const draft = gatewayKeyDrafts[key.id] ?? {
-                      allowedModels: key.allowedModels.join(', '),
-                      rateLimit: key.rateLimit === null ? '' : String(key.rateLimit),
-                      tokenLimitPerMinute:
-                        key.tokenLimitPerMinute === null ? '' : String(key.tokenLimitPerMinute),
-                      tokenLimitPerDay:
-                        key.tokenLimitPerDay === null ? '' : String(key.tokenLimitPerDay),
-                      concurrencyLimit:
-                        key.concurrencyLimit === null ? '' : String(key.concurrencyLimit),
-                      profile: key.profile,
-                    };
-                    return (
-                      <>
-                        <strong>{key.name}</strong>
-                        <p>
-                          {key.profile}: {key.usage.requests} total requests,{' '}
-                          {key.usage.successfulRequests} successful.
-                          {key.lastUsedAt
-                            ? `Last used ${new Date(key.lastUsedAt).toLocaleString()}`
-                            : 'Never used'}
-                        </p>
-                        <SettingsInput
-                          label="Allowed model IDs (blank means all enabled models)"
-                          value={draft.allowedModels}
-                          onChange={(value) => {
-                            setGatewayKeyDrafts((current) => ({
-                              ...current,
-                              [key.id]: { ...draft, allowedModels: value },
-                            }));
-                          }}
-                        />
-                        <Select
-                          label="Routing profile"
-                          value={draft.profile}
-                          onValueChange={(profile) => {
-                            setGatewayKeyDrafts((current) => ({
-                              ...current,
-                              [key.id]: { ...draft, profile },
-                            }));
-                          }}
-                          options={[
-                            { value: 'auto-free', label: 'Auto-Free' },
-                            { value: 'best', label: 'Best Available' },
-                            { value: 'fast', label: 'Fast' },
-                            { value: 'long-context', label: 'Long Context' },
-                            ...profiles
-                              .filter((profile) => !profile.builtin)
-                              .map((profile) => ({ value: profile.id, label: profile.name })),
-                          ]}
-                        />
-                        <SettingsInput
-                          label="Requests per minute (blank means unlimited)"
-                          value={draft.rateLimit}
-                          onChange={(value) => {
-                            setGatewayKeyDrafts((current) => ({
-                              ...current,
-                              [key.id]: { ...draft, rateLimit: value },
-                            }));
-                          }}
-                        />
-                        <SettingsInput
-                          label="Tokens per minute (blank means unlimited)"
-                          value={draft.tokenLimitPerMinute}
-                          onChange={(value) => {
-                            setGatewayKeyDrafts((current) => ({
-                              ...current,
-                              [key.id]: { ...draft, tokenLimitPerMinute: value },
-                            }));
-                          }}
-                        />
-                        <SettingsInput
-                          label="Tokens per day (blank means unlimited)"
-                          value={draft.tokenLimitPerDay}
-                          onChange={(value) => {
-                            setGatewayKeyDrafts((current) => ({
-                              ...current,
-                              [key.id]: { ...draft, tokenLimitPerDay: value },
-                            }));
-                          }}
-                        />
-                        <SettingsInput
-                          label="Concurrent requests (blank means unlimited)"
-                          value={draft.concurrencyLimit}
-                          onChange={(value) => {
-                            setGatewayKeyDrafts((current) => ({
-                              ...current,
-                              [key.id]: { ...draft, concurrencyLimit: value },
-                            }));
-                          }}
-                        />
-                        <UiV2.Button
-                          onClick={() => {
-                            const numberOrNull = (value: string) =>
-                              value.trim() ? Number(value) : null;
-                            const rateLimit = numberOrNull(draft.rateLimit);
-                            const tokenLimitPerMinute = numberOrNull(draft.tokenLimitPerMinute);
-                            const tokenLimitPerDay = numberOrNull(draft.tokenLimitPerDay);
-                            const concurrencyLimit = numberOrNull(draft.concurrencyLimit);
-                            if (
-                              [
-                                rateLimit,
-                                tokenLimitPerMinute,
-                                tokenLimitPerDay,
-                                concurrencyLimit,
-                              ].some(
-                                (value) =>
-                                  value !== null && (!Number.isInteger(value) || value < 1),
-                              )
-                            )
-                              return;
-                            const allowedModels = draft.allowedModels
-                              .split(',')
-                              .map((item) => item.trim())
-                              .filter(Boolean);
-                            void client.gateway
-                              .updateKey({
-                                id: key.id,
-                                patch: {
-                                  allowedModels,
-                                  rateLimit,
-                                  tokenLimitPerMinute,
-                                  tokenLimitPerDay,
-                                  concurrencyLimit,
-                                  profile: draft.profile,
-                                },
-                              })
-                              .then(() => {
-                                setGatewayKeyDrafts((current) => {
-                                  const { [key.id]: _removed, ...next } = current;
-                                  return next;
-                                });
-                                return cache.invalidateQueries({ queryKey: ['gateway-keys'] });
-                              });
-                          }}
-                        >
-                          Save key settings
-                        </UiV2.Button>
-                        <Switch
-                          label="Compress tool results"
-                          checked={key.compressToolResults}
-                          onCheckedChange={(compressToolResults) =>
-                            void client.gateway
-                              .updateKey({ id: key.id, patch: { compressToolResults } })
-                              .then(() => cache.invalidateQueries({ queryKey: ['gateway-keys'] }))
-                          }
-                        />
-                        <Switch
-                          label="Terse system prompt"
-                          checked={key.terseSystemPrompt}
-                          onCheckedChange={(terseSystemPrompt) =>
-                            void client.gateway
-                              .updateKey({ id: key.id, patch: { terseSystemPrompt } })
-                              .then(() => cache.invalidateQueries({ queryKey: ['gateway-keys'] }))
-                          }
-                        />
-                      </>
-                    );
-                  })()}
-                </div>
-                {!key.revokedAt && (
-                  <UiV2.Button
-                    variant="outline"
-                    onClick={() =>
-                      void client.gateway
-                        .revokeKey(key.id)
-                        .then(() => cache.invalidateQueries({ queryKey: ['gateway-keys'] }))
-                    }
-                  >
-                    Revoke
-                  </UiV2.Button>
-                )}
-              </div>
-            ))}
-            {gatewayKeysQuery.data?.length === 0 && (
-              <p className="settings-helper">No gateway keys yet.</p>
-            )}
-          </Group>
-          <Group title="Client setup">
-            <pre>
-              {JSON.stringify(
-                {
-                  $schema: 'https://opencode.ai/config.json',
-                  provider: {
-                    ferry: {
-                      npm: '@ai-sdk/openai-compatible',
-                      name: 'Ferry',
-                      options: { baseURL: `${gatewayHost}/v1`, apiKey: 'YOUR_FERRY_GATEWAY_KEY' },
-                      models: Object.fromEntries(
-                        [
-                          'ferry/auto-free',
-                          'ferry/best',
-                          'ferry/fast',
-                          'ferry/long-context',
-                          ...(settings?.routing.logicalModelMappings.map(
-                            (mapping) => mapping.logicalName,
-                          ) ?? []),
-                          ...models.map((model) => model.ref),
-                        ].map((id) => [id, { name: id }]),
-                      ),
-                    },
-                  },
-                },
-                null,
-                2,
-              )}
-            </pre>
-            <pre>{`Aider (PowerShell):\n$env:OPENAI_API_BASE = '${gatewayHost}/v1'\n$env:OPENAI_API_KEY = 'YOUR_FERRY_GATEWAY_KEY'\naider --model ferry/auto-free`}</pre>
-            <pre>{`Cline / Roo Code / Kilo: choose OpenAI Compatible, then set Base URL ${gatewayHost}/v1, API key YOUR_FERRY_GATEWAY_KEY, and model ferry/auto-free.\n\nContinue config.yaml:\nmodels:\n  - name: Ferry Auto-Free\n    provider: openai\n    model: ferry/auto-free\n    apiBase: ${gatewayHost}/v1\n    apiKey: YOUR_FERRY_GATEWAY_KEY`}</pre>
-            <pre>{`Claude Code (PowerShell):\n$env:ANTHROPIC_BASE_URL = '${gatewayHost}'\n$env:ANTHROPIC_AUTH_TOKEN = 'YOUR_FERRY_GATEWAY_KEY'\nclaude`}</pre>
+          <Group title="Keys and connected tools">
+            <SettingRow
+              title="Gateway dashboard"
+              helper="Create keys, copy setup for OpenCode, Claude Code or Codex, and watch requests live."
+            >
+              <UiV2.Button
+                size="sm"
+                variant="outline"
+                onClick={() => void navigate({ to: '/gateway' })}
+              >
+                Open Gateway
+              </UiV2.Button>
+            </SettingRow>
           </Group>
         </>
       );
     if (section === 'Routing')
       return (
         <>
-          <Group title="Paid spending caps">
+          <Group title="Auto routing">
             <p className="muted">
-              Global limits apply across every profile. Profile limits can make these stricter.
+              Auto balances capability, measured coding success, reliability and quota. It starts
+              free-only; paid backup requires an explicit Gateway key budget. First-response and
+              rate-limit settings below also govern Gateway requests.
             </p>
-            <div className="form-grid">
-              <SettingsInput
-                label="Global session cap ($)"
-                value={settings?.paidCaps.sessionUsd?.toString() ?? ''}
-                placeholder="No cap"
-                onChange={(value) =>
-                  settings &&
-                  void update({
-                    paidCaps: { ...settings.paidCaps, sessionUsd: value ? Number(value) : null },
-                  })
-                }
-              />
-              <SettingsInput
-                label="Global daily cap ($)"
-                value={settings?.paidCaps.dailyUsd?.toString() ?? ''}
-                placeholder="No cap"
-                onChange={(value) =>
-                  settings &&
-                  void update({
-                    paidCaps: { ...settings.paidCaps, dailyUsd: value ? Number(value) : null },
-                  })
-                }
-              />
-              <SettingsInput
-                label="Global monthly cap ($)"
-                value={settings?.paidCaps.monthlyUsd?.toString() ?? ''}
-                placeholder="No cap"
-                onChange={(value) =>
-                  settings &&
-                  void update({
-                    paidCaps: { ...settings.paidCaps, monthlyUsd: value ? Number(value) : null },
-                  })
-                }
-              />
-            </div>
+            <UiV2.Button variant="secondary" onClick={() => void navigate({ to: '/gateway' })}>
+              View current routing decisions
+            </UiV2.Button>
           </Group>
-          <Group title="Routing behavior">
-            <SettingRow
-              title="Planner/editor roles"
-              helper="Role model selection uses catalog quality priors, context fit, tool support, and observed reliability."
-            >
-              <span className="muted">Configure per profile</span>
-            </SettingRow>
-            <SettingRow
-              title="Benchmark quality weight"
-              helper="Give published coding and tool-use scores more or less influence. Models without scores remain neutral."
-            >
-              <div className="range-control">
-                <Slider
-                  label="Benchmark quality weight"
-                  min={0}
-                  max={12}
-                  step={1}
-                  value={settings?.routing.qualityWeight ?? 4}
+          <details className="settings-developer-details">
+            <summary>Advanced</summary>
+            <Group title="Model selection">
+              <SettingRow
+                title="When a picked model runs out"
+                helper="If the model you picked hits a usage limit or fails, Ferry can hand the task to the next eligible model with a handover note, ask you first, or stop."
+              >
+                <SegmentedControl
+                  label="When a picked model runs out"
+                  value={settings?.routing.pinnedExhaustion ?? 'handover'}
                   onValueChange={(value) =>
                     settings &&
-                    void update({ routing: { ...settings.routing, qualityWeight: value } })
+                    void update({
+                      routing: {
+                        ...settings.routing,
+                        pinnedExhaustion: value as typeof settings.routing.pinnedExhaustion,
+                      },
+                    })
                   }
+                  options={[
+                    { value: 'handover', label: 'Hand over' },
+                    { value: 'ask', label: 'Ask me' },
+                    { value: 'fail', label: 'Stop' },
+                  ]}
                 />
-                <span>{settings?.routing.qualityWeight ?? 4}</span>
-              </div>
-            </SettingRow>
-            <SettingRow
-              title="Tool-call repair for weaker models"
-              helper="Automatically recover tool calls written as text when native tool calling is unreliable."
-            >
-              <Switch
-                label="Tool-call repair for weaker models"
-                checked={settings?.toolCallRepair ?? true}
-                onCheckedChange={(toolCallRepair) => void update({ toolCallRepair })}
-              />
-            </SettingRow>
-          </Group>
-          {settings && (
-            <RoutingMappingsEditor
-              routing={settings.routing}
-              providers={providers}
-              update={(routing) => void update({ routing })}
-            />
-          )}
-          <Group title="Routing">
-            <p className="muted">
-              Choose how Ferry balances continuity, reliability, and provider capacity.
-            </p>
-            {routingRows.map((row) => (
-              <SettingRow key={row.key} title={row.title} helper={row.helper}>
-                <div className="inline-control">
-                  <span
-                    className="routing-info"
-                    role="img"
-                    title={row.info}
-                    aria-label={`${row.title} trade-off`}
-                  >
-                    <Info size={15} />
-                  </span>
-                  <Switch
-                    label={row.title}
-                    checked={settings?.routing[row.key] ?? true}
-                    onCheckedChange={(value) => {
-                      if (settings)
-                        void update({ routing: { ...settings.routing, [row.key]: value } });
-                    }}
+              </SettingRow>
+              <SettingRow
+                title="Planner/editor roles"
+                helper="Role model selection uses catalog quality priors, context fit, tool support, and observed reliability."
+              >
+                <button
+                  type="button"
+                  className="v2-link-button"
+                  onClick={() => {
+                    useUI.getState().setSettingsSection('Profiles');
+                  }}
+                >
+                  Configure per profile
+                </button>
+              </SettingRow>
+              <SettingRow
+                title="Benchmark quality weight"
+                helper="Give published coding and tool-use scores more or less influence. Models without scores remain neutral."
+              >
+                <div className="range-control">
+                  <Slider
+                    label="Benchmark quality weight"
+                    min={0}
+                    max={12}
+                    step={1}
+                    value={settings?.routing.qualityWeight ?? 4}
+                    onValueChange={(value) =>
+                      settings &&
+                      void update({ routing: { ...settings.routing, qualityWeight: value } })
+                    }
                   />
+                  <span>{settings?.routing.qualityWeight ?? 4}</span>
                 </div>
               </SettingRow>
-            ))}
-            <details className="routing-tune">
-              <summary>Tune</summary>
+              <SettingRow
+                title="Tool-call repair for weaker models"
+                helper="Automatically recover tool calls written as text when native tool calling is unreliable."
+              >
+                <Switch
+                  label="Tool-call repair for weaker models"
+                  checked={settings?.toolCallRepair ?? true}
+                  onCheckedChange={(toolCallRepair) => void update({ toolCallRepair })}
+                />
+              </SettingRow>
+            </Group>
+            <Group title="Rate limits and reliability">
+              <p className="muted">
+                Choose how Ferry balances continuity, reliability, and provider capacity.
+              </p>
+              <SettingRow
+                title="Wait for short rate limits"
+                helper="Stay on the same model while a per-minute limit refills."
+              >
+                <Switch
+                  label="Wait for short rate limits"
+                  checked={settings?.routing.paceShortLimits ?? true}
+                  onCheckedChange={(paceShortLimits) => {
+                    if (settings)
+                      void update({ routing: { ...settings.routing, paceShortLimits } });
+                  }}
+                />
+              </SettingRow>
+              <SettingRow
+                title="Maximum wait"
+                helper="Longer waits switch to another available model."
+              >
+                <div className="range-control">
+                  <Slider
+                    label="Maximum wait for short rate limits in seconds"
+                    min={0}
+                    max={120}
+                    step={1}
+                    value={settings?.routing.paceMaxWaitSeconds ?? 30}
+                    onValueChange={(paceMaxWaitSeconds) => {
+                      if (settings)
+                        void update({
+                          routing: {
+                            ...settings.routing,
+                            paceMaxWaitSeconds: Math.round(paceMaxWaitSeconds),
+                          },
+                        });
+                    }}
+                  />
+                  <span className="whitespace-nowrap">
+                    {settings?.routing.paceMaxWaitSeconds ?? 30} s
+                  </span>
+                </div>
+              </SettingRow>
+              <SettingRow
+                title="First-response timeout"
+                helper="Try another provider if no response begins. Local models are exempt."
+              >
+                <div className="range-control">
+                  <Slider
+                    label="First response timeout in seconds"
+                    min={1}
+                    max={120}
+                    step={1}
+                    value={settings?.routing.firstTokenTimeoutSeconds ?? 25}
+                    onValueChange={(firstTokenTimeoutSeconds) => {
+                      if (settings)
+                        void update({
+                          routing: {
+                            ...settings.routing,
+                            firstTokenTimeoutSeconds: Math.round(firstTokenTimeoutSeconds),
+                          },
+                        });
+                    }}
+                  />
+                  <span className="whitespace-nowrap">
+                    {settings?.routing.firstTokenTimeoutSeconds ?? 25} s
+                  </span>
+                </div>
+              </SettingRow>
+              <SettingRow
+                title="Pause a provider after N failed requests"
+                helper="Different requests since the last success, within 24 hours. Rate limits and quota never count. 0 = never."
+              >
+                <UiV2.Input
+                  type="number"
+                  min={0}
+                  step={1}
+                  className="w-20"
+                  aria-label="Pause a provider after N failed requests"
+                  value={settings?.routing.autoPauseAfterFailedRequests ?? 5}
+                  onChange={(event) => {
+                    const value = Number(event.target.value);
+                    if (settings && Number.isSafeInteger(value) && value >= 0)
+                      void update({
+                        routing: { ...settings.routing, autoPauseAfterFailedRequests: value },
+                      });
+                  }}
+                />
+              </SettingRow>
+              {routingRows
+                .filter((row) => row.key === 'stickySessions')
+                .map((row) => (
+                  <SettingRow key={row.key} title={row.title} helper={row.helper}>
+                    <div className="inline-control">
+                      <Switch
+                        label={row.title}
+                        checked={settings?.routing[row.key] ?? true}
+                        onCheckedChange={(value) => {
+                          if (settings)
+                            void update({ routing: { ...settings.routing, [row.key]: value } });
+                        }}
+                      />
+                    </div>
+                  </SettingRow>
+                ))}
+
               <SettingRow
                 title="Sticky session TTL"
                 helper="How long a conversation keeps its selected model."
@@ -1715,6 +1161,28 @@ export function SettingsCanvas() {
                   <span>{settings?.routing.stickyTtlMinutes ?? 30} min</span>
                 </div>
               </SettingRow>
+              {routingRows
+                .filter((row) => row.key !== 'stickySessions')
+                .sort(
+                  (a, b) =>
+                    Number(a.key === 'textToolFallbackEnabled') -
+                    Number(b.key === 'textToolFallbackEnabled'),
+                )
+                .map((row) => (
+                  <SettingRow key={row.key} title={row.title} helper={row.helper}>
+                    <div className="inline-control">
+                      <Switch
+                        label={row.title}
+                        checked={settings?.routing[row.key] ?? true}
+                        onCheckedChange={(value) => {
+                          if (settings)
+                            void update({ routing: { ...settings.routing, [row.key]: value } });
+                        }}
+                      />
+                    </div>
+                  </SettingRow>
+                ))}
+
               <SettingRow
                 title="Ramp start"
                 helper="Begin gradual demotion below this fraction of quota remaining."
@@ -1762,6 +1230,9 @@ export function SettingsCanvas() {
                     routing: {
                       ...settings.routing,
                       stickyTtlMinutes: 30,
+                      paceShortLimits: true,
+                      paceMaxWaitSeconds: 30,
+                      firstTokenTimeoutSeconds: 25,
                       qualityWeight: 4,
                       rampStart: 0.2,
                       rampFloor: 0.1,
@@ -1771,8 +1242,56 @@ export function SettingsCanvas() {
               >
                 Reset tune defaults
               </UiV2.Button>
-            </details>
-          </Group>
+            </Group>
+            <Group title="Spending caps">
+              <p className="muted">
+                Global limits apply across every profile. Profile limits can make these stricter.
+              </p>
+              <div className="settings-caps-grid">
+                <SettingsInput
+                  label="Global session cap ($)"
+                  value={settings?.paidCaps.sessionUsd?.toString() ?? ''}
+                  placeholder="No cap"
+                  onChange={(value) =>
+                    settings &&
+                    void update({
+                      paidCaps: { ...settings.paidCaps, sessionUsd: value ? Number(value) : null },
+                    })
+                  }
+                />
+                <SettingsInput
+                  label="Global daily cap ($)"
+                  value={settings?.paidCaps.dailyUsd?.toString() ?? ''}
+                  placeholder="No cap"
+                  onChange={(value) =>
+                    settings &&
+                    void update({
+                      paidCaps: { ...settings.paidCaps, dailyUsd: value ? Number(value) : null },
+                    })
+                  }
+                />
+                <SettingsInput
+                  label="Global monthly cap ($)"
+                  value={settings?.paidCaps.monthlyUsd?.toString() ?? ''}
+                  placeholder="No cap"
+                  onChange={(value) =>
+                    settings &&
+                    void update({
+                      paidCaps: { ...settings.paidCaps, monthlyUsd: value ? Number(value) : null },
+                    })
+                  }
+                />
+              </div>
+            </Group>
+            {settings && (
+              <RoutingMappingsEditor
+                routing={settings.routing}
+                loadingProviders={providersPending}
+                providers={providers}
+                update={(routing) => void update({ routing })}
+              />
+            )}
+          </details>
         </>
       );
     if (section === 'Optimizers') {
@@ -1784,177 +1303,298 @@ export function SettingsCanvas() {
         ultra: 'Only essential changes, risks, and the next action.',
       }[terse];
       return (
-        <Group title="Optimizers">
-          <SettingRow title="Terse level" helper={preview}>
-            <SegmentedControl
-              label="Terse level"
-              value={terse}
-              onValueChange={(value) => {
-                if (settings)
-                  void update({
-                    optimizers: { ...settings.optimizers, terse: value as typeof terse },
-                  });
+        <>
+          <Group title="Global defaults">
+            <SettingRow
+              title="Optimization preset"
+              helper="Gateway/API clients preserve fidelity. Saving these defaults changes built-in native agent profiles; custom profiles retain their own choices. Free native defaults are Caveman Lite and Lite replies."
+            >
+              <Select
+                label="Optimization preset"
+                value={
+                  optimizationAdvanced
+                    ? 'advanced'
+                    : settings
+                      ? optimizationPreset(settings.optimizers)
+                      : 'fidelity'
+                }
+                options={[
+                  { value: 'fidelity', label: 'Preserve fidelity' },
+                  { value: 'savings', label: 'Safe savings' },
+                  { value: 'advanced', label: 'Advanced' },
+                ]}
+                onValueChange={(value) => {
+                  setOptimizationAdvanced(value === 'advanced');
+                  if (settings && (value === 'fidelity' || value === 'savings'))
+                    void update({ optimizers: OPTIMIZATION_PRESETS[value] });
+                }}
+              />
+            </SettingRow>
+            <p className="muted">
+              Custom profiles override these.{' '}
+              <button
+                className="v2-link-button"
+                type="button"
+                onClick={() => {
+                  useUI.getState().setSettingsSection('Profiles');
+                }}
+              >
+                Open Profiles
+              </button>
+            </p>
+            <details
+              className="settings-developer-details"
+              open={optimizationAdvanced}
+              onToggle={(event) => {
+                setOptimizationAdvanced(event.currentTarget.open);
               }}
-              options={['off', 'lite', 'full', 'ultra'].map((value) => ({
-                value,
-                label: value.charAt(0).toUpperCase() + value.slice(1),
-              }))}
-            />
-          </SettingRow>
-          <SettingRow title="Tool-output filters" helper="Trim repeated build and test output.">
-            <Switch
-              label="Tool-output filters"
-              checked={settings?.optimizers.toolOutputFilters ?? false}
-              onCheckedChange={() => {
-                toggleOptimizer('toolOutputFilters');
-              }}
-            />
-          </SettingRow>
-          <SettingRow title="Recovery handles" helper="Keep a way to recover filtered output.">
-            <Switch
-              label="Recovery handles"
-              checked={settings?.optimizers.recoveryHandles ?? false}
-              onCheckedChange={() => {
-                toggleOptimizer('recoveryHandles');
-              }}
-            />
-          </SettingRow>
-          <SettingRow title="Context hygiene" helper="Remove stale context between steps.">
-            <Switch
-              label="Context hygiene"
-              checked={settings?.optimizers.contextHygiene ?? false}
-              onCheckedChange={() => {
-                toggleOptimizer('contextHygiene');
-              }}
-            />
-          </SettingRow>
-          <SettingRow title="RTK" helper="Downloads a pinned, checksum-verified binary.">
-            <Switch
-              label="RTK"
-              checked={settings?.optimizers.rtk ?? false}
-              onCheckedChange={() => {
-                toggleOptimizer('rtk');
-              }}
-            />
-          </SettingRow>
-          <SettingRow title="Benchmark mode" helper="Show measured changes for optimizer choices.">
-            <Switch
-              label="Benchmark mode"
-              checked={benchmarkMode}
-              onCheckedChange={(value) => {
-                setBenchmarkMode(value);
-                localStorage.setItem('ferry.benchmarkMode', String(value));
-              }}
-            />
-          </SettingRow>
-          <div className="stats-summary">
-            {!optimizerStats || optimizerStats.demo ? (
-              <>
-                <strong>No optimizer measurements yet</strong>
-                <span>Only recorded token counts appear here.</span>
-              </>
-            ) : (
-              <>
-                <strong>
-                  {optimizerStats.today.savedTokens.toLocaleString()} measured tokens saved today
-                </strong>
-                <span>
-                  {optimizerStats.today.percent}% · {optimizerStats.today.samples} recorded events
-                </span>
-              </>
-            )}
-          </div>
-        </Group>
+            >
+              <summary>Advanced</summary>
+              <SettingRow title="Reply style" helper={preview}>
+                <SegmentedControl
+                  label="Reply style"
+                  value={terse}
+                  onValueChange={(value) => {
+                    if (settings)
+                      void update({
+                        optimizers: { ...settings.optimizers, terse: value as typeof terse },
+                      });
+                  }}
+                  options={['off', 'lite', 'full', 'ultra'].map((value) => ({
+                    value,
+                    label:
+                      value === 'off' ? 'Normal' : value.charAt(0).toUpperCase() + value.slice(1),
+                  }))}
+                />
+              </SettingRow>
+              <SettingRow
+                title="Compress older conversation (Caveman)"
+                helper="Keep recent messages intact and compress older conversation to save input tokens."
+              >
+                <SegmentedControl
+                  label="Compress older conversation (Caveman)"
+                  value={settings?.optimizers.cavemanInput ?? 'off'}
+                  options={[
+                    { value: 'off', label: 'Off' },
+                    { value: 'lite', label: 'Lite' },
+                    { value: 'standard', label: 'Standard' },
+                  ]}
+                  onValueChange={(value) =>
+                    settings &&
+                    void update({
+                      optimizers: {
+                        ...settings.optimizers,
+                        cavemanInput: value as NonNullable<
+                          typeof settings
+                        >['optimizers']['cavemanInput'],
+                      },
+                    })
+                  }
+                />
+              </SettingRow>
+              <SettingRow title="Tool-output filters" helper="Trim repeated build and test output.">
+                <Switch
+                  label="Tool-output filters"
+                  checked={settings?.optimizers.toolOutputFilters ?? false}
+                  onCheckedChange={() => {
+                    toggleOptimizer('toolOutputFilters');
+                  }}
+                />
+              </SettingRow>
+              <SettingRow title="Recovery handles" helper="Keep a way to recover filtered output.">
+                <Switch
+                  label="Recovery handles"
+                  checked={settings?.optimizers.recoveryHandles ?? false}
+                  onCheckedChange={() => {
+                    toggleOptimizer('recoveryHandles');
+                  }}
+                />
+              </SettingRow>
+              <SettingRow
+                title="Context hygiene"
+                helper="Remove stale context between steps when recovery handles are enabled."
+              >
+                <Switch
+                  label="Context hygiene"
+                  checked={settings?.optimizers.contextHygiene ?? false}
+                  onCheckedChange={() => {
+                    toggleOptimizer('contextHygiene');
+                  }}
+                />
+              </SettingRow>
+              <SettingRow
+                title="RTK"
+                helper="Use an installed RTK binary to compress supported shell commands. If it is not on PATH, commands run normally."
+              >
+                <Switch
+                  label="RTK"
+                  checked={settings?.optimizers.rtk ?? false}
+                  onCheckedChange={() => {
+                    toggleOptimizer('rtk');
+                  }}
+                />
+              </SettingRow>
+            </details>
+          </Group>
+          <Group title="Measurements">
+            <div className="stats-summary">
+              {!optimizerStats ? (
+                <SkeletonRows rows={2} />
+              ) : optimizerStats.demo ? (
+                <>
+                  <strong>No optimizer measurements yet</strong>
+                  <span>Only recorded token counts appear here.</span>
+                </>
+              ) : (
+                <>
+                  <strong>
+                    {optimizerStats.today.savedTokens.toLocaleString()} measured tokens saved today
+                  </strong>
+                  <span>
+                    {optimizerStats.today.percent}% · {optimizerStats.today.samples} recorded events
+                  </span>
+                </>
+              )}
+            </div>
+            {optimizerStats?.cavemanLastRun ? (
+              <p className="muted">
+                Caveman · last measured run:{' '}
+                {optimizerStats.cavemanLastRun.savedTokens.toLocaleString()} estimated input tokens
+                saved ({optimizerStats.cavemanLastRun.percent.toFixed(1)}%) across{' '}
+                {optimizerStats.cavemanLastRun.samples} steps. Reply savings are not measurable per
+                response.
+              </p>
+            ) : null}
+          </Group>
+        </>
       );
     }
     if (section === 'Delegation')
       return (
-        <Group title="Delegation">
-          <SettingRow title="Mode" helper="Control whether Ferry can suggest or start a lane.">
-            <SegmentedControl
-              label="Delegation mode"
-              value={settings?.delegationMode ?? 'suggest'}
-              onValueChange={(value) =>
-                void update({
-                  delegationMode: value as NonNullable<typeof settings>['delegationMode'],
-                })
-              }
-              options={[
-                { value: 'off', label: 'Off' },
-                { value: 'suggest', label: 'Suggest' },
-                { value: 'auto', label: 'Auto' },
-              ]}
-            />
-          </SettingRow>
-          <h3>Merged lanes</h3>
-          {lanes.map((lane) => (
-            <div className="lane-row" key={lane.name}>
-              <strong>{lane.implementer}</strong>
-              <span>{lane.name}</span>
-              <small>{lane.model ?? lane.effort ?? lane.variant ?? 'Default'}</small>
-              <small>{lane.source}</small>
-              <span className={`status-pill ${lane.trusted ? 'ok' : 'pending'}`}>
-                {lane.trusted ? 'Trusted' : 'Untrusted'}
-              </span>
-            </div>
-          ))}
-          {lanes.some((lane) => lane.implementer === 'opencode' && !lane.model?.trim()) && (
-            <p className="muted" role="status">
-              Choose a model for the OpenCode lane in its lane configuration, or set a default model
-              in your OpenCode config. Delegation cannot start without one.
-            </p>
-          )}
-          <h3>CLI detection</h3>
-          {providers
-            .filter((provider) => provider.kind === 'cli')
-            .map((provider) => (
-              <SettingRow
-                key={provider.id}
-                title={provider.name}
-                helper={
-                  provider.keyStatus === 'not_applicable' ? 'Detected' : 'Status not verified'
+        <>
+          <Group title="Delegation">
+            <SettingRow title="Mode" helper="Control whether Ferry can suggest or start a lane.">
+              <SegmentedControl
+                label="Delegation mode"
+                value={settings?.delegationMode ?? 'suggest'}
+                onValueChange={(value) =>
+                  void update({
+                    delegationMode: value as NonNullable<typeof settings>['delegationMode'],
+                  })
                 }
-              >
-                <span className="status-pill ok">
-                  {provider.keyStatus === 'not_applicable' ? 'Available' : 'Installed'}
-                </span>
-              </SettingRow>
-            ))}
-          <h3>ACP agent detection</h3>
-          <p className="muted">
-            Ferry checks PATH and the version command. Pi credentials remain managed by Pi.
-          </p>
-          {acpAgents.map((agent) => {
-            const configured = lanes.some(
-              (lane) => lane.implementer === 'acp' && lane.agent === agent.id,
-            );
-            return (
-              <div className="lane-row" key={agent.id}>
-                <strong>{agent.name}</strong>
-                <small>
-                  {agent.available
-                    ? `${agent.version ?? agent.executable ?? agent.command}${configured ? ' · Configured in a lane' : ''}`
-                    : agent.installHint}
-                </small>
-                <span className={`status-pill ${agent.available ? 'ok' : 'pending'}`}>
-                  {agent.available ? 'Installed' : 'Not installed'}
-                </span>
-                {agent.verified && (
-                  <span className="status-pill ok">Verified · {agent.verifiedAt}</span>
-                )}
-                {agent.caution && (
-                  <span className="status-pill pending" title={agent.cautionNote ?? undefined}>
-                    {agent.cautionNote ?? 'Use caution'}
-                  </span>
-                )}
-              </div>
-            );
-          })}
-        </Group>
+                options={[
+                  { value: 'off', label: 'Off' },
+                  { value: 'suggest', label: 'Suggest' },
+                  { value: 'auto', label: 'Auto' },
+                ]}
+              />
+            </SettingRow>
+          </Group>
+          <Group title="Merged lanes">
+            <p className="muted">
+              Agents Ferry can hand work to, merged from your user and project configuration.
+            </p>
+            {lanesPending ? (
+              <SkeletonRows rows={3} />
+            ) : (
+              <ul className="v2-list" aria-label="Merged lanes">
+                {lanes.map((lane) => (
+                  <li className="v2-list-row" key={lane.name}>
+                    <span className="v2-list-main">
+                      <strong>{lane.name}</strong>
+                      <small>
+                        {lane.implementer} ·{' '}
+                        {lane.model ?? lane.effort ?? lane.variant ?? 'Default'}
+                      </small>
+                    </span>
+                    <span className="v2-list-meta">{lane.source}</span>
+                    <span
+                      className="v2-status-pill"
+                      data-tone={lane.trusted ? 'success' : 'warning'}
+                    >
+                      {lane.trusted ? 'Trusted' : 'Untrusted'}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {lanes.some((lane) => lane.implementer === 'opencode' && !lane.model?.trim()) && (
+              <p className="muted" role="status">
+                Choose a model for the OpenCode lane in its lane configuration, or set a default
+                model in your OpenCode config. Delegation cannot start without one.
+              </p>
+            )}
+          </Group>
+          <Group title="Coding CLI connections">
+            <p className="muted">
+              Manage installed clients, signed-in accounts and model routing in Providers &amp;
+              keys. Delegation uses the same connections.
+            </p>
+            <UiV2.Button
+              variant="secondary"
+              onClick={() => {
+                useUI.getState().openSettings('Providers & keys');
+              }}
+            >
+              Manage CLI connections
+            </UiV2.Button>
+          </Group>
+          <Group title="ACP agent detection">
+            <p className="muted">
+              Agents that speak the Agent Client Protocol. Ferry checks PATH and the version
+              command; Pi credentials remain managed by Pi.
+            </p>
+            {acpAgentsPending ? (
+              <SkeletonRows rows={3} />
+            ) : (
+              <ul className="v2-list" aria-label="ACP agents">
+                {acpAgents.map((agent) => {
+                  const configured = lanes.some(
+                    (lane) => lane.implementer === 'acp' && lane.agent === agent.id,
+                  );
+                  return (
+                    <li className="v2-list-row" key={agent.id}>
+                      <span className="v2-list-main">
+                        <strong>{agent.name}</strong>
+                        <small>
+                          {agent.available
+                            ? `${agent.version ?? agent.executable ?? agent.command}${configured ? ' · Configured in a lane' : ''}`
+                            : agent.installHint}
+                        </small>
+                        {agent.caution && (
+                          <small className="settings-warning">
+                            <AlertTriangle size={14} aria-hidden="true" />
+                            {agent.cautionNote ?? 'Use caution'}
+                          </small>
+                        )}
+                      </span>
+                      {agent.verified && (
+                        <span className="v2-list-meta">Adapter tested {agent.verifiedAt}</span>
+                      )}
+                      {agent.caution && (
+                        <span className="v2-status-pill" data-tone="warning">
+                          Caution
+                        </span>
+                      )}
+                      <span
+                        className="v2-status-pill"
+                        data-tone={agent.available ? 'success' : 'muted'}
+                      >
+                        {agent.available ? 'Installed' : 'Not installed'}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </Group>
+        </>
       );
     if (section === 'Permissions')
       return (
         <PermissionsContent
+          rules={settings?.permissionRules ?? []}
+          onRules={(permissionRules) => void update({ permissionRules })}
           mode={settings?.permissionMode ?? 'ask'}
           onMode={(value) =>
             void update({ permissionMode: value as NonNullable<typeof settings>['permissionMode'] })
@@ -1984,25 +1624,32 @@ export function SettingsCanvas() {
                 }
               />
             </SettingRow>
-            {providers
-              .filter((provider) => provider.dataUse)
-              .map((provider) => (
-                <SettingRow
-                  key={provider.id}
-                  title={provider.name}
-                  helper={provider.dataUse ?? ''}
-                />
-              ))}
+            {providersPending ? (
+              <SkeletonRows rows={3} />
+            ) : (
+              providers
+                .filter((provider) => provider.dataUse)
+                .map((provider) => (
+                  <SettingRow
+                    key={provider.id}
+                    title={provider.name}
+                    helper={provider.dataUse ?? ''}
+                  />
+                ))
+            )}
             <SettingRow
               title="Log retention"
               helper="Choose how long local activity stays available."
             >
               <Select
                 label="Log retention"
-                value={logRetention}
+                value={
+                  settings?.logRetentionDays === null
+                    ? 'forever'
+                    : String(settings?.logRetentionDays ?? 30)
+                }
                 onValueChange={(value) => {
-                  setLogRetention(value);
-                  localStorage.setItem('ferry.logRetention', value);
+                  void update({ logRetentionDays: value === 'forever' ? null : Number(value) });
                 }}
                 options={[
                   { value: '7', label: '7 days' },
@@ -2012,78 +1659,83 @@ export function SettingsCanvas() {
                 ]}
               />
             </SettingRow>
-            <div className="button-row">
-              <UiV2.Button size="sm" disabled>
-                Export data
-              </UiV2.Button>
-              <UiV2.Button size="sm" disabled>
-                Delete local data
-              </UiV2.Button>
-            </div>
+            <DiagnosticsPanel />
           </Group>
-          <Group title="Integrations">
+        </>
+      );
+    if (section === 'Integrations')
+      return (
+        <>
+          {' '}
+          <Group title="MCP servers">
             <p className="muted">Connect local tools through Model Context Protocol.</p>
-            {mcps.map((server) => (
-              <SettingRow
-                key={server.id}
-                title={server.name}
-                helper={`${server.transport} - ${String(server.toolCount)} tools`}
-              >
-                <div className="inline-control">
-                  <span className="status-pill">{server.status}</span>
-                  <Switch
-                    label={server.name}
-                    checked={server.status === 'connected'}
-                    onCheckedChange={(value) => void toggleMcp(server.id, value)}
-                  />
-                </div>
-              </SettingRow>
-            ))}
+            {mcpsPending ? (
+              <SkeletonRows rows={3} />
+            ) : (
+              mcps.map((server) => (
+                <SettingRow
+                  key={server.id}
+                  title={server.name}
+                  helper={`${server.transport} - ${String(server.toolCount)} tools`}
+                >
+                  <div className="inline-control">
+                    <span
+                      className="v2-status-pill"
+                      data-tone={server.status === 'connected' ? 'success' : 'muted'}
+                    >
+                      {server.status === 'connected' ? 'Connected' : 'Disconnected'}
+                    </span>
+                    <Switch
+                      label={server.name}
+                      checked={server.status === 'connected'}
+                      disabled={pendingActions.includes(server.id)}
+                      onCheckedChange={(value) => void toggleMcp(server.id, value)}
+                    />
+                  </div>
+                </SettingRow>
+              ))
+            )}
+            {!mcpsPending && mcps.length === 0 && (
+              <p className="muted">No MCP servers yet. Add a server to connect local tools.</p>
+            )}
             <UiV2.Button
               size="sm"
+              variant="outline"
               onClick={() => {
                 setAddMcp(true);
               }}
             >
-              Add server
+              <Plus aria-hidden="true" /> Add server
             </UiV2.Button>
           </Group>
           <Group title="Local workflows">
             <p className="muted">Enable local instructions and reusable workflows.</p>
-            {skills.map((skill) => (
-              <SettingRow key={skill.id} title={skill.name} helper={skill.description}>
-                <Switch
-                  label={skill.name}
-                  checked={skill.enabled}
-                  onCheckedChange={(value) => void toggleSkill(skill.id, value)}
-                />
-              </SettingRow>
-            ))}
+            {skillsPending ? (
+              <SkeletonRows rows={3} />
+            ) : (
+              skills.map((skill) => (
+                <SettingRow
+                  key={skill.id}
+                  title={skill.name.charAt(0).toUpperCase() + skill.name.slice(1)}
+                  helper={skill.description}
+                >
+                  <Switch
+                    label={skill.name}
+                    checked={skill.enabled}
+                    disabled={pendingActions.includes(skill.id)}
+                    onCheckedChange={(value) => void toggleSkill(skill.id, value)}
+                  />
+                </SettingRow>
+              ))
+            )}
           </Group>
+          {!skillsPending && skills.length === 0 && (
+            <p className="muted">No local workflows yet.</p>
+          )}
         </>
       );
     return (
       <>
-        <details className="settings-developer-details">
-          <summary>Developer diagnostics</summary>
-          <DeveloperSettings
-            providerHealth={providers}
-            mockLatency={settings?.developer.mockLatency ?? false}
-            injectErrors={settings?.developer.injectErrors ?? false}
-            realDomains={settings?.developer.realDomains ?? []}
-            availableDomains={window.ferryEngineHello?.realDomains ?? []}
-            update={(patch) =>
-              void update({
-                developer: {
-                  showReferenceOverlay: settings?.developer.showReferenceOverlay ?? false,
-                  mockLatency: patch.mockLatency ?? settings?.developer.mockLatency ?? false,
-                  injectErrors: patch.injectErrors ?? settings?.developer.injectErrors ?? false,
-                  realDomains: patch.realDomains ?? settings?.developer.realDomains ?? [],
-                },
-              })
-            }
-          />
-        </details>
         <Group title="About Ferry">
           <div className="about-card">
             <div className="ferry-mark-large">
@@ -2091,11 +1743,17 @@ export function SettingsCanvas() {
             </div>
             <div>
               <strong>Ferry</strong>
-              <p>Version {appVersion ?? info?.version ?? 'unknown'}</p>
-              <p>
-                Channel {window.ferryHost?.channel ?? 'beta'} · Commit{' '}
-                {window.ferryHost?.commit ?? 'unknown'}
-              </p>
+              {!info && !appVersion ? (
+                <SkeletonStat />
+              ) : (
+                <p>Version {appVersion ?? info?.version}</p>
+              )}
+              {info && (
+                <p>
+                  Channel {window.ferryHost?.channel ?? 'beta'} · Commit{' '}
+                  {window.ferryHost?.commit ?? 'unknown'}
+                </p>
+              )}
             </div>
           </div>
           {window.ferryHost && (
@@ -2181,40 +1839,133 @@ export function SettingsCanvas() {
               )}
             </>
           )}
-          <h3>Notices</h3>
+        </Group>
+        <Group title="Notices">
           <div className="notice-list">
             <span>React Bits · MIT + Commons Clause</span>
             <span>lucide · ISC</span>
             <span>simple-icons · CC0</span>
-            <span>Inter · OFL</span>
+            <span>LobeHub icons · MIT</span>
+            <span>Geist and Geist Mono · OFL</span>
+            <span>OmniRoute Caveman rules · MIT</span>
           </div>
         </Group>
+        <DiagnosticsPanel />
+        <details className="settings-developer-details">
+          <summary>Developer diagnostics</summary>
+          <DeveloperSettings
+            providerHealth={providers}
+            mockLatency={settings?.developer.mockLatency ?? false}
+            injectErrors={settings?.developer.injectErrors ?? false}
+            realDomains={settings?.developer.realDomains ?? []}
+            availableDomains={window.ferryEngineHello?.realDomains ?? []}
+            update={(patch) =>
+              void update({
+                developer: {
+                  showReferenceOverlay: settings?.developer.showReferenceOverlay ?? false,
+                  mockLatency: patch.mockLatency ?? settings?.developer.mockLatency ?? false,
+                  injectErrors: patch.injectErrors ?? settings?.developer.injectErrors ?? false,
+                  realDomains: patch.realDomains ?? settings?.developer.realDomains ?? [],
+                },
+              })
+            }
+          />
+        </details>
       </>
     );
   };
+  const transcriptWidth = useUI((state) => state.transcriptWidth);
+  const motion = useUI((state) => state.motion);
   const pageCopy = settingsPageCopy[section] ?? {
     title: section,
     description: 'Adjust how Ferry works across your workspaces.',
   };
+  const needle = sectionQuery.trim().toLocaleLowerCase();
+  const visibleSections = settingsSections.filter(
+    (name) =>
+      !needle ||
+      name.toLocaleLowerCase().includes(needle) ||
+      settingsSectionKeywords[name].some((keyword) => keyword.includes(needle)),
+  );
   return (
     <section className="canvas v2-settings-page">
-      <nav className="v2-settings-nav" aria-label="Settings sections">
-        {settingsSections.map((name) => (
-          <button
-            aria-current={section === name ? 'page' : undefined}
-            className={section === name ? 'active' : ''}
-            key={name}
-            onClick={() => {
-              useUI.getState().setSettingsSection(name);
+      <aside className="v2-settings-sidebar">
+        <label className="v2-settings-search">
+          <Search aria-hidden="true" />
+          <input
+            aria-label="Search settings"
+            onChange={(event) => {
+              setSectionQuery(event.target.value);
             }}
-            type="button"
+            onKeyDown={(event) => {
+              const first = visibleSections[0];
+              if (event.key === 'Enter' && first) useUI.getState().setSettingsSection(first);
+            }}
+            placeholder="Search"
+            value={sectionQuery}
+          />
+        </label>
+        <nav className="v2-settings-nav" aria-label="Settings sections">
+          {settingsSectionGroups.map((group) => {
+            const names = group.sections.filter((name) => visibleSections.includes(name));
+            if (!names.length) return null;
+            return (
+              <div className="v2-settings-nav-group" key={group.label}>
+                <span className="v2-settings-sidebar-label">{group.label}</span>
+                {names.map((name) => {
+                  const Icon = settingsSectionIcons[name];
+                  return (
+                    <button
+                      aria-current={section === name ? 'page' : undefined}
+                      className={section === name ? 'active' : ''}
+                      key={name}
+                      onClick={() => {
+                        useUI.getState().setSettingsSection(name);
+                      }}
+                      type="button"
+                    >
+                      <Icon aria-hidden="true" />
+                      {name}
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })}
+          {visibleSections.length === 0 && (
+            <p className="v2-settings-no-results">No matching settings</p>
+          )}
+        </nav>
+      </aside>
+      <div className="v2-settings-content" ref={contentRef}>
+        <UiV2.Button
+          aria-label="Close settings"
+          className="v2-settings-close"
+          onClick={() => {
+            useUI.getState().closeSettings();
+          }}
+          size="icon"
+          variant="ghost"
+        >
+          <X aria-hidden="true" />
+        </UiV2.Button>
+        {cloudStatus?.storageMode === 'cloud' && !cloudStatus.auth.signedIn && (
+          <div
+            className="mb-4 flex items-center justify-between gap-3 rounded-lg bg-muted p-3"
+            role="status"
           >
-            {name}
-          </button>
-        ))}
-      </nav>
-      <main className="v2-settings-content">
-        <h1 className="sr-only">Settings</h1>
+            <span>Cloud sync is paused until you sign in.</span>
+            <UiV2.Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                useUI.getState().setSettingsSection('Storage & Cloud');
+              }}
+            >
+              Sign in to Cloud
+            </UiV2.Button>
+          </div>
+        )}
         <PageHeader
           className="v2-settings-header"
           level={2}
@@ -2225,21 +1976,13 @@ export function SettingsCanvas() {
             section === 'General' ||
             (section !== 'Profiles' && saveFeedback[section]) ? (
               <div className="v2-settings-actions">
-                {section === 'General' && (
-                  <UiV2.Button
-                    variant="ghost"
-                    onClick={() => {
-                      setConfirm('Reset layout?');
-                      setConfirmAction(() => () => {
-                        useUI.getState().resetLayout();
-                      });
-                    }}
-                  >
-                    Reset layout
-                  </UiV2.Button>
-                )}
                 {pendingSettings && (
-                  <UiV2.Button variant="default" onClick={() => void saveSettings()}>
+                  <UiV2.Button
+                    size="sm"
+                    variant="default"
+                    disabled={saving}
+                    onClick={() => void saveSettings()}
+                  >
                     Save changes
                   </UiV2.Button>
                 )}
@@ -2258,7 +2001,8 @@ export function SettingsCanvas() {
           }
         />
         {body()}
-      </main>
+        {actionError && <p role="alert">{actionError}</p>}
+      </div>
       <ProviderKeyDialog
         showRoutingControls
         provider={keyProvider}
@@ -2267,7 +2011,7 @@ export function SettingsCanvas() {
           if (!open) setKeyProvider(null);
         }}
       />
-      <Dialog
+      <ConfirmDialog
         open={Boolean(confirm)}
         onOpenChange={(open) => {
           if (!open) {
@@ -2276,30 +2020,16 @@ export function SettingsCanvas() {
           }
         }}
         title={confirm}
-        description="Review this change before confirming."
-      >
-        <div className="button-row dialog-actions">
-          <UiV2.Button
-            onClick={() => {
-              setConfirm('');
-              setConfirmAction(null);
-            }}
-          >
-            Cancel
-          </UiV2.Button>
-          <UiV2.Button
-            variant="default"
-            onClick={() => {
-              setConfirm('');
-              const action = confirmAction;
-              setConfirmAction(null);
-              if (action) void action();
-            }}
-          >
-            Confirm
-          </UiV2.Button>
-        </div>
-      </Dialog>
+        description={confirmDescription}
+        confirmLabel="Confirm"
+        destructive={confirmDestructive}
+        onConfirm={() => {
+          setConfirm('');
+          const action = confirmAction;
+          setConfirmAction(null);
+          if (action) void action();
+        }}
+      />
       <Dialog
         open={addMcp}
         onOpenChange={setAddMcp}
@@ -2321,6 +2051,7 @@ export function SettingsCanvas() {
           />
           <div className="button-row dialog-actions">
             <UiV2.Button
+              variant="outline"
               onClick={() => {
                 setAddMcp(false);
               }}
@@ -2340,52 +2071,26 @@ export function SettingsCanvas() {
           </div>
         </div>
       </Dialog>
-      <Dialog
-        open={Boolean(gatewaySecret)}
-        onOpenChange={(open) => {
-          if (!open) setGatewaySecret('');
-        }}
-        title="Copy your Ferry key"
-        description="This key is shown once. Copy it into your coding tool now. Ferry stores only its hash."
-      >
-        <div className="dialog-form">
-          <pre>{gatewaySecret}</pre>
-          <div className="button-row dialog-actions">
-            <UiV2.Button onClick={() => void navigator.clipboard.writeText(gatewaySecret)}>
-              Copy key
-            </UiV2.Button>
-            <UiV2.Button
-              variant="default"
-              onClick={() => {
-                setGatewaySecret('');
-              }}
-            >
-              Done
-            </UiV2.Button>
-          </div>
-        </div>
-      </Dialog>
     </section>
   );
 }
 
 function Group({ title, children }: { title?: string; children: React.ReactNode }) {
-  const section = useUI((state) => state.settingsSection);
-  const sectionTitle = settingsPageCopy[section]?.title;
-  const visibleTitle = title === sectionTitle ? undefined : title;
   return (
-    <Section {...(visibleTitle ? { title: visibleTitle } : {})} className="settings-group-card">
+    <Section {...(title ? { title } : {})} level={3} className="settings-group-card">
       {children}
     </Section>
   );
 }
 
 function RoutingMappingsEditor({
+  loadingProviders,
   routing,
   providers,
   update,
 }: {
   routing: RoutingSettings;
+  loadingProviders: boolean;
   providers: Provider[];
   update: (routing: RoutingSettings) => void;
 }) {
@@ -2412,7 +2117,7 @@ function RoutingMappingsEditor({
 
   return (
     <>
-      <Group title="Logical model mappings">
+      <Group title="Model mappings">
         <p className="muted">
           Give one model name to multiple upstream models. Gateway requests still use normal routing
           eligibility and free-first scoring.
@@ -2424,6 +2129,7 @@ function RoutingMappingsEditor({
             <span role="columnheader">Upstream ID</span>
             <span />
           </div>
+          {routing.logicalModelMappings.length === 0 && <p className="muted">No mappings yet</p>}
           {routing.logicalModelMappings.map((mapping, index) => (
             <div
               className="routing-mapping-row"
@@ -2437,22 +2143,17 @@ function RoutingMappingsEditor({
                   changeMapping(index, { ...mapping, logicalName: event.target.value });
                 }}
               />
-              <select
-                aria-label={`Provider ${String(index + 1)}`}
+              <Select
+                label={`Provider ${String(index + 1)}`}
                 value={mapping.providerId}
-                onChange={(event) => {
-                  changeMapping(index, {
-                    ...mapping,
-                    providerId: event.target.value as Provider['id'],
-                  });
+                onValueChange={(value) => {
+                  changeMapping(index, { ...mapping, providerId: value as Provider['id'] });
                 }}
-              >
-                {providers.map((provider) => (
-                  <option key={provider.id} value={provider.id}>
-                    {provider.name}
-                  </option>
-                ))}
-              </select>
+                options={providers.map((provider) => ({
+                  value: provider.id,
+                  label: provider.name,
+                }))}
+              />
               <input
                 aria-label={`Upstream ID ${String(index + 1)}`}
                 value={mapping.upstreamId}
@@ -2498,62 +2199,177 @@ function RoutingMappingsEditor({
           Add mapping
         </UiV2.Button>
       </Group>
-      <Group title="Provider request overrides">
-        <p className="muted">
-          Strip or force request parameters, add headers, or map an upstream error status. Catalog
-          defaults are included when no user value replaces them.
-        </p>
-        <label className="v2-settings-field">
-          <span>Provider</span>
-          <select
-            value={providerId}
-            onChange={(event) => {
-              setProviderId(event.target.value);
+      <details className="settings-developer-details">
+        <summary>Provider request overrides</summary>
+        <Group title="Advanced request parameters">
+          <p className="muted">
+            Strip or force request parameters, add headers, or map an upstream error status. Catalog
+            defaults are included when no user value replaces them.
+          </p>
+          <div className="v2-settings-field">
+            <span>Provider</span>
+            {loadingProviders ? (
+              <SkeletonRows rows={1} />
+            ) : (
+              <Select
+                label="Provider"
+                value={providerId}
+                onValueChange={setProviderId}
+                options={providers.map((provider) => ({
+                  value: provider.id,
+                  label: provider.name,
+                }))}
+              />
+            )}
+          </div>
+          <label className="v2-settings-field">
+            <span>Overrides (JSON)</span>
+            <textarea
+              aria-label="Provider request overrides JSON"
+              className="routing-overrides-editor"
+              spellCheck={false}
+              value={overrideDraft}
+              onChange={(event) => {
+                setOverrideDraft(event.target.value);
+              }}
+            />
+          </label>
+          {overrideError && (
+            <p className="text-destructive" role="alert">
+              {overrideError}
+            </p>
+          )}
+          <UiV2.Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              try {
+                const parsed: unknown = JSON.parse(overrideDraft);
+                const validated = ProviderRequestOverridesSchema.parse(parsed);
+                update({
+                  ...routing,
+                  providerOverrides: { ...routing.providerOverrides, [providerId]: validated },
+                });
+                setOverrideError('');
+              } catch (error) {
+                setOverrideError(error instanceof Error ? error.message : String(error));
+              }
             }}
           >
-            {providers.map((provider) => (
-              <option key={provider.id} value={provider.id}>
-                {provider.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="v2-settings-field">
-          <span>Overrides (JSON)</span>
-          <textarea
-            aria-label="Provider request overrides JSON"
-            className="routing-overrides-editor"
-            spellCheck={false}
-            value={overrideDraft}
-            onChange={(event) => {
-              setOverrideDraft(event.target.value);
+            Apply override
+          </UiV2.Button>
+        </Group>
+      </details>
+    </>
+  );
+}
+
+/** Desktop-only preferences kept by the main process (tray, close button, OS notifications). */
+export function NotificationSettings() {
+  const [preferences, setPreferences] = useState<ShellPreferences | null>(null);
+  const [error, setError] = useState(''),
+    [busy, setBusy] = useState(false);
+  const lock = useRef(false);
+  const load = () => {
+    void window.ferryHost
+      ?.getShellPreferences()
+      .then(setPreferences)
+      .catch((cause: unknown) => {
+        setError(
+          cause instanceof Error ? cause.message : 'Could not load notification preferences.',
+        );
+      });
+  };
+  useEffect(() => {
+    load();
+  }, []);
+  const change = (patch: Partial<ShellPreferences>) => {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setError('');
+    void window.ferryHost
+      ?.setShellPreferences(patch)
+      .then(setPreferences)
+      .catch((cause: unknown) => {
+        setError(
+          cause instanceof Error ? cause.message : 'Could not save notification preferences.',
+        );
+      })
+      .finally(() => {
+        lock.current = false;
+        setBusy(false);
+      });
+  };
+  if (!window.ferryHost)
+    return (
+      <Group title="Notifications">
+        <p className="muted">Notifications and the tray are available in the desktop app.</p>
+      </Group>
+    );
+  if (!preferences)
+    return (
+      <Group title="Notify me">
+        {error ? (
+          <p role="alert">
+            {error}{' '}
+            <UiV2.Button variant="secondary" onClick={load}>
+              Retry
+            </UiV2.Button>
+          </p>
+        ) : (
+          <SkeletonRows rows={3} />
+        )}
+      </Group>
+    );
+  return (
+    <>
+      {error && <p role="alert">{error}</p>}
+      <Group title="Notify me">
+        <SettingRow
+          title="When a chat finishes"
+          helper="A Windows notification when a reply is ready or a run stops with an error, while Ferry is in the background."
+        >
+          <Switch
+            label="Notify when a chat finishes"
+            checked={preferences.notifyChatFinished}
+            disabled={busy}
+            onCheckedChange={(enabled) => {
+              change({ notifyChatFinished: enabled });
             }}
           />
-        </label>
-        {overrideError && (
-          <p className="text-destructive" role="alert">
-            {overrideError}
-          </p>
-        )}
-        <UiV2.Button
-          size="sm"
-          variant="outline"
-          onClick={() => {
-            try {
-              const parsed: unknown = JSON.parse(overrideDraft);
-              const validated = ProviderRequestOverridesSchema.parse(parsed);
-              update({
-                ...routing,
-                providerOverrides: { ...routing.providerOverrides, [providerId]: validated },
-              });
-              setOverrideError('');
-            } catch (error) {
-              setOverrideError(error instanceof Error ? error.message : String(error));
-            }
-          }}
+        </SettingRow>
+        <SettingRow
+          title="When a chat needs approval"
+          helper="A Windows notification when a run is waiting for you to allow an action."
         >
-          Apply override
-        </UiV2.Button>
+          <Switch
+            label="Notify when a chat needs approval"
+            checked={preferences.notifyApproval}
+            disabled={busy}
+            onCheckedChange={(enabled) => {
+              change({ notifyApproval: enabled });
+            }}
+          />
+        </SettingRow>
+      </Group>
+      <Group title="Window">
+        <SettingRow
+          title="Close button"
+          helper="Keep Ferry running in the tray so chats continue and notifications still arrive."
+        >
+          <SegmentedControl
+            label="Close button"
+            value={preferences.closeToTray ? 'tray' : 'quit'}
+            onValueChange={(value) => {
+              change({ closeToTray: value === 'tray' });
+            }}
+            options={[
+              { value: 'tray', label: 'Minimize to tray' },
+              { value: 'quit', label: 'Quit Ferry' },
+            ]}
+          />
+        </SettingRow>
       </Group>
     </>
   );
@@ -2578,26 +2394,23 @@ function SettingRow({
     </div>
   );
 }
-function PermissionsContent({ mode, onMode }: { mode: string; onMode: (value: string) => void }) {
-  const [rules, setRules] = useState(() => {
-    try {
-      const parsed: unknown = JSON.parse(
-        localStorage.getItem('ferry.permissionRules') ??
-          '[{"effect":"ask","pattern":"npm test*","tool":"run_command"}]',
-      );
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(isPermissionRule);
-    } catch {
-      return [];
-    }
-  });
-  const persist = (next: typeof rules) => {
-    setRules(next);
-    localStorage.setItem('ferry.permissionRules', JSON.stringify(next));
-  };
+function PermissionsContent({
+  mode,
+  onMode,
+  rules,
+  onRules: persist,
+}: {
+  mode: string;
+  onMode: (value: string) => void;
+  rules: import('@ferry/shared').UserPermissionRule[];
+  onRules: (rules: import('@ferry/shared').UserPermissionRule[]) => void;
+}) {
   return (
     <Group title="Permissions">
-      <SettingRow title="Default mode" helper="Rules apply in order for matching tools.">
+      <SettingRow
+        title="Default mode"
+        helper="Deny takes precedence, then Ask, then user Allow. Project rules can tighten permissions."
+      >
         <SegmentedControl
           label="Permission mode"
           value={mode}
@@ -2620,15 +2433,25 @@ function PermissionsContent({ mode, onMode }: { mode: string; onMode: (value: st
         <span>Pattern</span>
         <span />
       </div>
+      {rules.length === 0 && (
+        <p className="muted">No rules yet. Add a rule to customize tool permissions.</p>
+      )}
       {rules.map((rule, index) => (
         <div className="rule-row" key={index}>
           <Select
             label="Rule effect"
             value={rule.effect}
             onValueChange={(value) => {
-              persist(rules.map((item, i) => (i === index ? { ...item, effect: value } : item)));
+              persist(
+                rules.map((item, i) =>
+                  i === index ? { ...item, effect: value as typeof item.effect } : item,
+                ),
+              );
             }}
-            options={['allow', 'ask', 'deny'].map((value) => ({ value, label: value }))}
+            options={['ask', 'allow', 'deny'].map((value) => ({
+              value,
+              label: value.charAt(0).toUpperCase() + value.slice(1),
+            }))}
           />
           <Select
             label="Rule tool"
@@ -2637,7 +2460,10 @@ function PermissionsContent({ mode, onMode }: { mode: string; onMode: (value: st
               persist(rules.map((item, i) => (i === index ? { ...item, tool: value } : item)));
             }}
             options={['run_command', 'read_file', 'edit_file', 'write_file', 'delegate', 'mcp'].map(
-              (value) => ({ value, label: value }),
+              (value) => ({
+                value,
+                label: value.replaceAll('_', ' ').replace(/^./, (char) => char.toUpperCase()),
+              }),
             )}
           />
           <input
@@ -2652,23 +2478,33 @@ function PermissionsContent({ mode, onMode }: { mode: string; onMode: (value: st
               );
             }}
           />
-          <button
-            className="quiet-icon"
-            aria-label="Remove rule"
-            onClick={() => {
-              persist(rules.filter((_, i) => i !== index));
-            }}
-          >
-            ×
-          </button>
+          <UiV2.TooltipProvider>
+            <UiV2.Tooltip>
+              <UiV2.TooltipTrigger asChild>
+                <UiV2.Button
+                  size="icon"
+                  variant="ghost"
+                  aria-label="Remove rule"
+                  onClick={() => {
+                    persist(rules.filter((_, i) => i !== index));
+                  }}
+                >
+                  <X aria-hidden="true" />
+                </UiV2.Button>
+              </UiV2.TooltipTrigger>
+              <UiV2.TooltipContent>Remove rule</UiV2.TooltipContent>
+            </UiV2.Tooltip>
+          </UiV2.TooltipProvider>
         </div>
       ))}
       <UiV2.Button
         size="sm"
+        variant="outline"
         onClick={() => {
           persist([...rules, { effect: 'ask', pattern: 'npm test*', tool: 'run_command' }]);
         }}
       >
+        <Plus aria-hidden="true" />
         Add rule
       </UiV2.Button>
     </Group>
@@ -2753,41 +2589,42 @@ function DeveloperSettings({
           {engine?.status ?? 'connecting'}
         </span>
       </SettingRow>
-      <SettingRow
-        title="Domain routing"
-        helper="Domains stay on mock until the core reports an implementation."
-      >
-        <div className="setting-inline-stack domain-routing-grid">
-          {FERRY_DOMAINS.map((domain) => {
-            const selectable = availableDomains.includes(domain);
-            const route = realDomains.includes(domain) && selectable ? 'real' : 'mock';
-            return (
-              <label className="domain-route-control" key={domain}>
-                <span>{domain}</span>
-                <select
-                  aria-label={`${domain} route`}
-                  disabled={!selectable}
-                  value={route}
-                  onChange={(event) => {
-                    const value = event.currentTarget.value;
-                    const next =
-                      value === 'real'
-                        ? [...new Set([...realDomains, domain])]
-                        : realDomains.filter((name) => name !== domain);
-                    window.ferryHybrid?.setRealDomains(
-                      next.filter((name) => availableDomains.includes(name)),
-                    );
-                    update({ realDomains: next });
-                  }}
-                >
-                  <option value="mock">Mock</option>
-                  <option value="real">Real</option>
-                </select>
-              </label>
-            );
-          })}
-        </div>
-      </SettingRow>
+      {window.ferryHost ? null : (
+        <SettingRow
+          title="Domain routing"
+          helper="Web preview only: domains stay on mock until the core reports an implementation."
+        >
+          <div className="setting-inline-stack domain-routing-grid">
+            {FERRY_DOMAINS.map((domain) => {
+              const selectable = availableDomains.includes(domain);
+              const route = realDomains.includes(domain) && selectable ? 'real' : 'mock';
+              return (
+                <label className="domain-route-control" key={domain}>
+                  <span>{domain}</span>
+                  <SegmentedControl
+                    label={`${domain} route`}
+                    value={route}
+                    options={[
+                      { value: 'mock', label: 'Mock' },
+                      { value: 'real', label: 'Real', disabled: !selectable },
+                    ]}
+                    onValueChange={(value) => {
+                      const next =
+                        value === 'real'
+                          ? [...new Set([...realDomains, domain])]
+                          : realDomains.filter((name) => name !== domain);
+                      window.ferryHybrid?.setRealDomains(
+                        next.filter((name) => availableDomains.includes(name)),
+                      );
+                      update({ realDomains: next });
+                    }}
+                  />
+                </label>
+              );
+            })}
+          </div>
+        </SettingRow>
+      )}
       <SettingRow
         title="Native module self-test"
         helper="Loaded inside the Electron utility process."

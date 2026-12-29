@@ -1,4 +1,5 @@
 import type { GatewayMessage } from './index.js';
+import { CliEffortSchema, type CliEffort } from '@ferry/shared';
 
 export type CanonicalPart =
   | { type: 'text'; text: string }
@@ -32,7 +33,61 @@ export interface CanonicalRequest {
   toolChoice?: unknown;
   maxTokens?: number;
   temperature?: number;
+  /** Raw reasoning-effort token, preserved verbatim (native CLI tokens included, not enum-coerced). */
+  effort?: CliEffort;
   stream: boolean;
+}
+/**
+ * An explicit reasoning control that is not a valid effort token is a 400, never silently dropped.
+ * (Whether a valid token is *supported* is checked against the resolved model at dispatch time.)
+ */
+function malformedEffort(value: unknown): never {
+  throw Object.assign(
+    new Error(
+      `Unsupported reasoning effort ${JSON.stringify(value)}. Provide a lowercase effort token such as low, medium, high, xhigh, max, none, or a token advertised by the target model.`,
+    ),
+    { code: 'unsupported_request', statusCode: 400 },
+  );
+}
+/**
+ * Preserve the caller's raw reasoning-effort token. Advertised native tokens (e.g. `ultra`, `none`)
+ * are kept instead of being collapsed into the legacy six-value API enum.
+ */
+function canonicalReasoningEffort(input: Record<string, unknown>): { effort?: CliEffort } {
+  const nested =
+    input.reasoning && typeof input.reasoning === 'object'
+      ? (input.reasoning as Record<string, unknown>).effort
+      : undefined;
+  const raw = input.reasoning_effort ?? nested;
+  if (raw === undefined || raw === null) return {};
+  const parsed = CliEffortSchema.safeParse(raw);
+  if (!parsed.success) malformedEffort(raw);
+  return { effort: parsed.data };
+}
+export function anthropicReasoningEffort(input: Record<string, unknown>): { effort?: CliEffort } {
+  const output =
+    input.output_config && typeof input.output_config === 'object'
+      ? (input.output_config as Record<string, unknown>)
+      : undefined;
+  const rawEffort = output?.effort;
+  let explicit: CliEffort | undefined;
+  if (rawEffort !== undefined && rawEffort !== null) {
+    const parsed = CliEffortSchema.safeParse(rawEffort);
+    if (!parsed.success) malformedEffort(rawEffort);
+    explicit = parsed.data;
+  }
+  const thinking =
+    input.thinking && typeof input.thinking === 'object'
+      ? (input.thinking as Record<string, unknown>)
+      : undefined;
+  if (!thinking || thinking.type === 'disabled') return explicit ? { effort: explicit } : {};
+  if (explicit !== undefined) return { effort: explicit };
+  if (thinking.type === 'adaptive') return { effort: 'high' };
+  if (thinking.type === 'enabled') {
+    const budget = Number(thinking.budget_tokens);
+    return { effort: budget <= 4096 ? 'low' : budget <= 16384 ? 'medium' : 'high' };
+  }
+  return {};
 }
 
 export interface CanonicalUsage {
@@ -199,6 +254,7 @@ export function openAiChatToCanonical(input: Record<string, unknown>): Canonical
     ...(input.tool_choice !== undefined ? { toolChoice: input.tool_choice } : {}),
     ...(typeof input.max_tokens === 'number' ? { maxTokens: input.max_tokens } : {}),
     ...(typeof input.temperature === 'number' ? { temperature: input.temperature } : {}),
+    ...canonicalReasoningEffort(input),
     stream: input.stream === true,
   };
 }
@@ -271,12 +327,18 @@ export function openAiResponsesToCanonical(input: Record<string, unknown>): Cano
       })
     : undefined;
   const canonicalTools = convertTools(tools);
+  const choice = record(input.tool_choice);
+  const toolChoice =
+    choice?.type === 'function' && typeof choice.name === 'string'
+      ? { type: 'function', function: { name: choice.name } }
+      : input.tool_choice;
   return {
     model: input.model,
     messages,
     ...(canonicalTools ? { tools: canonicalTools } : {}),
-    ...(input.tool_choice !== undefined ? { toolChoice: input.tool_choice } : {}),
+    ...(toolChoice !== undefined ? { toolChoice } : {}),
     ...(typeof input.max_output_tokens === 'number' ? { maxTokens: input.max_output_tokens } : {}),
+    ...canonicalReasoningEffort(input),
     stream: input.stream === true,
   };
 }
@@ -321,6 +383,7 @@ export function anthropicToCanonical(input: Record<string, unknown>): CanonicalR
     ...(canonicalTools ? { tools: canonicalTools } : {}),
     stream: input.stream === true,
     ...(typeof input.max_tokens === 'number' ? { maxTokens: input.max_tokens } : {}),
+    ...anthropicReasoningEffort(input),
   };
 }
 
@@ -427,9 +490,7 @@ export function canonicalToGatewayMessages(messages: CanonicalMessage[]): {
           : [],
       );
       const visible = item.parts.filter((part) => part.type !== 'tool_result');
-      const providerVisible = visible.filter(
-        (part) => part.type === 'text' || part.type === 'image',
-      );
+      const providerVisible = visible;
       const text = providerVisible
         .filter((part) => part.type === 'text')
         .map((part) => (part as { text: string }).text)
@@ -437,6 +498,9 @@ export function canonicalToGatewayMessages(messages: CanonicalMessage[]): {
       const imageParts = providerVisible
         .filter((part) => part.type === 'image')
         .map((part) => ({ type: 'image', image: (part as { url: string }).url }));
+      const reasoningParts = providerVisible
+        .filter((part) => part.type === 'reasoning')
+        .map((part) => ({ type: 'reasoning', text: (part as { text: string }).text }));
       const toolCalls = item.toolCalls?.map((call) => ({
         id: call.id,
         type: 'function',
@@ -444,9 +508,10 @@ export function canonicalToGatewayMessages(messages: CanonicalMessage[]): {
       }));
       const message: GatewayMessage = {
         role: item.role,
-        content: imageParts.length
-          ? [...(text ? [{ type: 'text', text }] : []), ...imageParts]
-          : text,
+        content:
+          imageParts.length || reasoningParts.length
+            ? [...(text ? [{ type: 'text', text }] : []), ...imageParts, ...reasoningParts]
+            : text,
         ...(toolCalls?.length ? { tool_calls: toolCalls } : {}),
         ...(item.toolCallId ? { tool_call_id: item.toolCallId } : {}),
       };

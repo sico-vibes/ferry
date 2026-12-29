@@ -3,6 +3,10 @@
 Marketing site for Ferry. Next.js App Router, Tailwind CSS, and TypeScript.
 It does not build or start the Electron desktop app.
 
+`pnpm build` writes a static export to `apps/landing/out`. Any static file host
+can serve that directory. The page is a single route with in-page anchors, so
+hosts only need to serve `index.html` at `/` and the generated assets.
+
 ## Local commands
 
 From the repository root, install only this app and the workspace tooling:
@@ -11,32 +15,24 @@ From the repository root, install only this app and the workspace tooling:
 pnpm install --filter ferry --filter @ferry/landing...
 pnpm --filter @ferry/landing dev
 pnpm --filter @ferry/landing build
+pnpm --filter @ferry/landing start
 ```
 
 From this directory, after dependencies are linked:
 
 ```sh
 pnpm build
+pnpm start
 ```
 
-`pnpm build` runs `next build`. It does not run `electron-vite` or package the desktop app.
+`pnpm build` runs `next build` and does not run `electron-vite` or package the
+desktop app. `pnpm start` serves the static export on port 3000.
 
-## Vercel
+Set `NEXT_PUBLIC_SITE_URL` to the production origin, including `https://`, so
+canonical, Open Graph, sitemap, and robots URLs stay absolute. If it is unset,
+the build uses `http://localhost:3000`.
 
-| Setting | Value |
-| --- | --- |
-| Framework preset | Next.js |
-| Root Directory | `apps/landing` |
-| Install command | `cd ../.. && pnpm install --filter @ferry/landing... --frozen-lockfile` |
-| Build command | `pnpm build` |
-| Output | Next.js default (do not set a static output directory) |
-| Node.js | 22.x |
-
-`vercel.json` in this directory sets the same install and build commands. The install filter links `@ferry/landing` and its npm dependencies. It does not install Electron, `better-sqlite3`, or `node-pty`.
-
-Set `NEXT_PUBLIC_SITE_URL` to the production origin, including `https://`, so canonical, Open Graph, sitemap, and robots URLs stay absolute. If it is unset, the build uses `VERCEL_PROJECT_PRODUCTION_URL` or `VERCEL_URL`.
-
-Include files outside the root directory can stay off. Brand marks and product screenshots are copied into `public/`.
+Brand marks and product screenshots are copied into `public/`.
 
 ## Page
 

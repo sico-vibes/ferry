@@ -1,8 +1,12 @@
+import { canonicalProviderId, providerDefinition } from '@ferry/shared';
+import { Writable } from 'node:stream';
+import { runOAuthLogin } from './oauth-login.js';
 import { defineCommand, runMain } from 'citty';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { createClientAsync, inspectLocalCore, resolveEngineDataDirectory } from './client.js';
 import { good, muted, warn } from './colors.js';
+import { formatLimits } from './format.js';
 import {
   clearGatewayStatus,
   gatewayDataDir,
@@ -11,17 +15,25 @@ import {
   writeGatewayStatus,
 } from './gateway.js';
 import { collectDoctor } from './doctor.js';
+import { isSupportedTool } from './tool-config.js';
+import { configureTool, runTool } from './tools.js';
 import type { FerryClient } from '@ferry/client';
 import {
   LogicalModelMappingSchema,
   ModelRefSchema,
   ProviderIdSchema,
   RoutingSettingsSchema,
+  CliEffortSchema,
+  formatRunReport,
+  type CliConnectionKind,
+  type CliConnectionSettingsPatch,
+  type RunReport,
   type MessagePart,
   type Profile,
   type Provider,
   type Session,
 } from '@ferry/shared';
+import { connectionSummaryLine, isCliConnectionKind } from './cli-connections.js';
 
 /* Event handlers intentionally return promises to the event emitter; the parser narrows argv flags. */
 /* eslint-disable @typescript-eslint/no-confusing-void-expression, @typescript-eslint/no-unnecessary-condition, @typescript-eslint/return-await, @typescript-eslint/consistent-type-definitions, @typescript-eslint/restrict-template-expressions */
@@ -47,6 +59,8 @@ export async function runPrompt(
   const settings = await client.settings.get();
   if (options.permission) await client.settings.update({ permissionMode: options.permission });
   const workspace = await client.workspaces.open(cwd);
+  // An explicit CLI run is the user's confirmation to operate in this folder.
+  if (!workspace.trusted) await client.workspaces.trust(workspace.id);
   const profiles = await client.profiles.list();
   const profile = profiles.find((item) => item.name === profileName) ?? profiles[0];
   const session = await client.sessions.create({
@@ -67,12 +81,21 @@ export async function runPrompt(
   let stepLimitExceeded = false;
   let terminalStatusEmitted = false;
   let observedSteps = 0;
+  let runReport: RunReport | undefined;
+  const pauseWarnings = new Set<string>();
   const seenParts = new Set<string>();
   let finishRun!: () => void;
   const done = new Promise<void>((resolve) => {
     finishRun = resolve;
   });
   const disposers = [
+    client.on('agent.event', ({ sessionId, event }) => {
+      if (sessionId === session.id && event.type === 'status' && event.status === 'waiting')
+        publish({ type: 'agent.event', sessionId, event }, event.message);
+    }),
+    client.on('run.completed', (event) => {
+      if (event.sessionId === session.id) runReport = event.report;
+    }),
     client.on('session.delta', (event) => {
       if (event.sessionId !== session.id) return;
       publish({ type: 'session.delta', ...event }, event.textDelta);
@@ -141,7 +164,17 @@ export async function runPrompt(
     }),
     client.on('task.updated', (event) => publish({ type: 'task.updated', payload: event })),
     client.on('quota.updated', (event) => publish({ type: 'quota.updated', payload: event })),
-    client.on('provider.updated', (event) => publish({ type: 'provider.updated', payload: event })),
+    client.on('provider.updated', (event) => {
+      const pause = event.pausedReason;
+      const marker = `${event.id}:${pause?.at ?? ''}`;
+      if (pause && !pauseWarnings.has(marker)) {
+        pauseWarnings.add(marker);
+        publish(
+          { type: 'provider.updated', payload: event },
+          `Warning: ${event.name} paused after ${pause.failedRequests} failed requests. Use ferry providers resume ${event.id}.\n`,
+        );
+      } else publish({ type: 'provider.updated', payload: event });
+    }),
     client.on('delegation.updated', (event) =>
       publish({ type: 'delegation.updated', payload: event }),
     ),
@@ -181,6 +214,27 @@ export async function runPrompt(
     if (options.permission)
       await client.settings.update({ permissionMode: settings.permissionMode });
   }
+  const detail = await client.sessions.get(session.id);
+  runReport ??= detail.session.runReport;
+  if (json && !options.quiet) {
+    const lastAssistant = detail.messages.findLast((message) => message.role === 'assistant');
+    process.stdout.write(
+      `${JSON.stringify({
+        type: 'run.completed',
+        sessionId: session.id,
+        servedModel: lastAssistant?.modelRef ?? detail.session.modelRef,
+        attempts: lastAssistant?.modelAttempts ?? [],
+        outcome: runReport?.outcome ?? (failed ? 'error' : 'completed'),
+        warnings: runReport?.warnings ?? [],
+        report: runReport,
+      })}\n`,
+    );
+  }
+  if (runReport)
+    publish(
+      { type: 'run.report', sessionId: session.id, ...runReport },
+      formatRunReport(runReport).join('\n'),
+    );
   if (stepLimitExceeded) {
     if (!options.quiet)
       process.stderr.write(
@@ -190,7 +244,15 @@ export async function runPrompt(
   }
   if (approvalNeeded) return 3;
   if (paidCapReached) return 5;
-  return failed ? 1 : 0;
+  return runExitCode(failed, runReport);
+}
+
+export function runExitCode(failed: boolean, report?: Pick<RunReport, 'outcome'>): number {
+  return report?.outcome === 'completed_with_warnings'
+    ? 0
+    : failed || report?.outcome === 'error'
+      ? 1
+      : 0;
 }
 
 function emit(json: boolean, event: Record<string, unknown>, human?: string) {
@@ -254,7 +316,9 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
   let verbose = argv.includes('--verbose');
   let client: (FerryClient & { dispose?: () => Promise<void> }) | undefined;
   try {
-    const flags = readFlags(argv);
+    const separator = argv.indexOf('--');
+    const toolArgs = separator < 0 ? [] : argv.slice(separator + 1);
+    const flags = readFlags(separator < 0 ? argv : argv.slice(0, separator));
     json = flags.values.json === true;
     verbose = flags.values.verbose === true;
     validateFlags(flags.values);
@@ -269,7 +333,11 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
         : (flags.values.engine ?? (process.env.FERRY_ENGINE === 'mock' ? 'mock' : 'local'));
     if (engine !== 'mock' && engine !== 'local')
       throw new CliError(2, 'Invalid --engine. Use mock or local.');
-    if (command === 'run') validateRunArguments(flags);
+    const tool = flags.positionals[1];
+    const toolCommand = (command === 'run' || command === 'configure') && isSupportedTool(tool);
+    if (command === 'run' && !toolCommand) validateRunArguments(flags);
+    if (command === 'configure' && !toolCommand)
+      throw new CliError(2, 'Usage: ferry configure <claude|codex|opencode> [--print]');
     if (command === 'resume' && !flags.positionals[1])
       throw new CliError(2, 'Usage: ferry resume <sessionId>');
     if (command && !CLI_COMMANDS.has(command)) throw new CliError(2, `Unknown command: ${command}`);
@@ -301,16 +369,37 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
     }
     if (command === 'doctor' && flags.values.providers !== true)
       return await doctor(dataDir, undefined, json);
+    if (toolCommand && engine === 'local') {
+      const selection = await inspectLocalCore(dataDir);
+      if (selection.kind === 'start') await startGatewayDaemon(dataDir);
+    }
     client = await createClientAsync({
       engine,
       ...(dataDir ? { dataDir } : {}),
     });
+    if (toolCommand && isSupportedTool(tool)) {
+      const options = {
+        native: command === 'run' && flags.values.native === true,
+        keyId: stringFlag(flags.values.key),
+        model: stringFlag(flags.values.model),
+        preview: flags.values[command === 'run' ? 'dry-run' : 'print'] === true,
+        args: toolArgs,
+        json,
+      };
+      return await (command === 'run'
+        ? runTool(client, tool, options)
+        : configureTool(client, tool, options));
+    }
+    if (command === 'cloud')
+      return await cloudCommand(client, flags.positionals.slice(1), flags.values, json);
     if (command === 'gateway')
       return await gatewayCommand(flags.positionals.slice(1), json, client, dataDir, flags.values);
     if (!command) {
       const { interactive } = await import('./interactive.js');
-      await interactive(client, cwd);
-      return 0;
+      return await interactive(client, cwd, engine, {
+        noProject: flags.values['no-project'] === true,
+        continue: flags.values.continue === true,
+      });
     }
     if (command === 'run') {
       if (engine === 'local') await assertLocalProvidersConfigured(client);
@@ -383,6 +472,8 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
     if (command === 'models' && flags.positionals[1] === 'map')
       return await modelMapCommand(client, flags.positionals.slice(2), json);
     if (command === 'models') throw new CliError(2, 'Usage: ferry models map list|set|remove');
+    if (command === 'connect')
+      return await connectCommand(client, flags.positionals.slice(1), flags.values, json);
     if (command === 'oauth')
       return await oauth(
         client,
@@ -434,6 +525,118 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
   }
 }
 
+async function cloudCommand(
+  client: FerryClient,
+  args: string[],
+  flags: Record<string, string | boolean>,
+  json: boolean,
+): Promise<number> {
+  const [action, mode] = args;
+  if (action === 'status') {
+    const status = await client.cloud.status();
+    writeResult(
+      json,
+      status,
+      `Storage: ${status.storageMode}\nCloud configured: ${status.configured ? 'yes' : 'no'}\nSigned in: ${status.auth.signedIn ? (status.auth.email ?? 'yes') : 'no'}\nPending sync: ${status.sync.pending}\nFailed sync: ${status.sync.failed}\n`,
+    );
+    return 0;
+  }
+  if (action === 'mode' && (mode === 'local' || mode === 'cloud')) {
+    const result = await client.cloud.setStorageMode({ mode });
+    writeResult(json, result, `Storage mode set to ${mode}. Restart Ferry to apply.\n`);
+    return 0;
+  }
+  if (action === 'sync') {
+    await client.cloud.syncNow();
+    writeResult(json, { synced: true }, 'Cloud sync finished.\n');
+    return 0;
+  }
+  if (action === 'logout') {
+    await client.cloud.signOut();
+    writeResult(json, { signedOut: true }, 'Signed out of Ferry Cloud.\n');
+    return 0;
+  }
+  if (action === 'migrate-keys') {
+    const counts = await client.cloud.migrateLocalKeys();
+    writeResult(
+      json,
+      counts,
+      `Copied ${counts.migrated} keys; ${counts.missing} missing; ${counts.failed} failed.\n`,
+    );
+    return counts.failed ? 1 : 0;
+  }
+  if (action === 'login') {
+    if (Object.hasOwn(flags, 'password'))
+      throw new CliError(2, 'Passwords cannot be passed as command-line arguments.');
+    const cloudStatus = await client.cloud.status();
+    const email =
+      stringFlag(flags.email) ??
+      process.env.FERRY_CLOUD_OWNER_EMAIL ??
+      cloudStatus.ownerEmail ??
+      '';
+    if (!email)
+      throw new CliError(2, 'Provide --email or set FERRY_CLOUD_OWNER_EMAIL before login.');
+    let password = process.env.FERRY_CLOUD_PASSWORD;
+    if (process.stdin.isTTY && process.stdout.isTTY) password = await readHiddenPassword();
+    if (!password)
+      throw new CliError(
+        2,
+        'Use an interactive terminal or set FERRY_CLOUD_PASSWORD for non-interactive login.',
+      );
+    try {
+      const auth = await client.cloud.signIn({ email, password });
+      writeResult(json, auth, 'Signed in to Ferry Cloud.\n');
+      return 0;
+    } catch (error) {
+      const safe =
+        error instanceof Error
+          ? error.message.split(password).join('[REDACTED]')
+          : 'Cloud sign-in failed.';
+      throw new CliError(1, safe);
+    }
+  }
+  throw new CliError(
+    2,
+    'Usage: ferry cloud status|login [--email <email>]|logout|mode <local|cloud>|sync|migrate-keys',
+  );
+}
+
+async function readHiddenPassword(): Promise<string> {
+  process.stderr.write('Cloud password: ');
+  const input = process.stdin;
+  if (!input.isTTY || !input.setRawMode)
+    throw new CliError(2, 'A TTY is required to prompt for a password.');
+  const wasRaw = input.isRaw;
+  input.setRawMode(true);
+  input.resume();
+  return await new Promise<string>((resolve, reject) => {
+    let value = '';
+    const cleanup = () => {
+      input.setRawMode?.(wasRaw ?? false);
+      input.pause();
+      input.removeListener('data', onData);
+    };
+    const onData = (chunk: Buffer) => {
+      for (const byte of chunk) {
+        if (byte === 3) {
+          cleanup();
+          reject(new CliError(130, 'Login cancelled.'));
+          return;
+        }
+        if (byte === 13 || byte === 10) {
+          cleanup();
+          process.stderr.write('\n');
+          resolve(value);
+          return;
+        }
+        if (byte === 127 || byte === 8) value = value.slice(0, -1);
+        else value += String.fromCharCode(byte);
+      }
+    };
+    input.on('data', onData);
+  });
+}
+
 class CliError extends Error {
   constructor(
     readonly code: number,
@@ -457,7 +660,9 @@ async function assertLocalProvidersConfigured(client: FerryClient): Promise<void
 function isProviderConfigured(provider: Provider): boolean {
   return (
     provider.enabled &&
-    (provider.keyStatus !== 'missing' || (!provider.keyRequired && provider.modelCount > 0))
+    (provider.keyRequired === false
+      ? provider.modelCount > 0
+      : provider.keyStatus !== 'missing' && provider.keyStatus !== 'not_applicable')
   );
 }
 
@@ -486,15 +691,19 @@ export async function main(): Promise<void> {
         '',
         'Commands:',
         '  run <prompt> [--model-ref ref] [--yes-paid]  Run a task with an optional explicit model',
+        '  run <claude|codex|opencode> [--key id] [--model ref] [--dry-run] [-- args]  Launch a tool',
+        '  configure <claude|codex|opencode> [--print]    Preview or write tool config with a backup',
         '  status                                        Show engine and provider status',
+        '  cloud status|login|logout|mode|sync|migrate-keys  Manage Ferry Cloud storage and account',
         '  serve --gateway                              Run Ferry core and Gateway in the foreground',
         '  gateway start|stop|status                    Manage the local Gateway',
-        '  gateway keys create <name> [profile]         Create a Gateway key (shown once)',
+        '  gateway keys create <name> [profile] [--allowed-models <ref,ref>]  Create a Gateway key',
         '  gateway keys list|show|update|revoke <id>     List, inspect, update, or revoke Gateway keys',
         '  providers keys <provider> <action>            Manage provider keys without argv secrets',
         '  providers routing <provider>                  Show or set provider priority and weight',
         '  providers overrides <provider>                Show effective provider request overrides',
         '  models map list|set|remove                     Manage logical model mappings and aliases',
+        '  connect list|refresh|verify|update             Manage installed CLI connections and opt-ins',
         '  profiles affinity <profile> [soft|strict]      Show or set profile account affinity',
       ].join('\n'),
     },
@@ -516,6 +725,7 @@ export async function main(): Promise<void> {
 type Flags = { positionals: string[]; values: Record<string, string | boolean> };
 const CLI_COMMANDS = new Set([
   'run',
+  'configure',
   'resume',
   'serve',
   'gateway',
@@ -530,9 +740,11 @@ const CLI_COMMANDS = new Set([
   'doctor',
   'keys',
   'settings',
+  'cloud',
   'init',
   'models',
   'status',
+  'connect',
 ]);
 
 export async function gatewayCommand(
@@ -661,6 +873,31 @@ function gatewayLimitPatch(
   options: Record<string, string | boolean>,
 ): NonNullable<Parameters<FerryClient['gateway']['updateKey']>[0]['patch']> {
   const patch: NonNullable<Parameters<FerryClient['gateway']['updateKey']>[0]['patch']> = {};
+  if (options['paid-backup'] !== undefined) {
+    const value = options['paid-backup'];
+    if (value !== true && value !== 'true' && value !== 'false')
+      throw new CliError(2, 'Use --paid-backup true|false.');
+    patch.paidBackup = value === true || value === 'true';
+  }
+  if (options['budget-usd'] !== undefined) {
+    const value = options['budget-usd'];
+    const amount = typeof value === 'string' && value.trim() ? Number(value) : NaN;
+    if (!Number.isFinite(amount) || amount <= 0)
+      throw new CliError(2, '--budget-usd must be a positive monthly dollar limit.');
+    patch.budgetUsd = amount;
+  }
+  if (options['allowed-models'] !== undefined) {
+    const value = options['allowed-models'];
+    if (typeof value !== 'string' || !value.trim())
+      throw new CliError(
+        2,
+        'Invalid --allowed-models. Provide a comma-separated list of model refs.',
+      );
+    const refs = value.split(',').map((ref) => ref.trim());
+    if (refs.some((ref) => !ref))
+      throw new CliError(2, 'Invalid --allowed-models. Model refs must not be empty.');
+    patch.allowedModels = [...new Set(refs)];
+  }
   const limits = [
     ['rpm', 'rateLimit'],
     ['concurrency', 'concurrencyLimit'],
@@ -927,14 +1164,115 @@ export async function providerOverridesCommand(
   return 0;
 }
 
+export async function connectCommand(
+  client: FerryClient,
+  args: string[],
+  flags: Record<string, string | boolean>,
+  json: boolean,
+): Promise<number> {
+  const [action, id] = args;
+  if (action === undefined || action === 'list') {
+    const connections = await client.cliConnections.list();
+    writeResult(
+      json,
+      connections,
+      connections.map((connection) => connectionSummaryLine(connection)).join('\n') + '\n',
+    );
+    return 0;
+  }
+  if (action === 'refresh') {
+    let kind: CliConnectionKind | undefined;
+    if (id !== undefined) {
+      if (!isCliConnectionKind(id)) throw new CliError(2, `Unknown installed CLI: ${id}`);
+      kind = id;
+    }
+    const connections = kind
+      ? await client.cliConnections.refresh(kind)
+      : await client.cliConnections.refresh();
+    writeResult(
+      json,
+      connections,
+      connections.map((connection) => connectionSummaryLine(connection)).join('\n') + '\n',
+    );
+    return 0;
+  }
+  if (action === 'verify') {
+    if (!id || !isCliConnectionKind(id))
+      throw new CliError(
+        2,
+        'Usage: ferry connect verify <codex-cli|claude-code-cli|opencode-cli> [--model <ref>]',
+      );
+    const model = stringFlag(flags.model);
+    if (model && !ModelRefSchema.safeParse(model).success)
+      throw new CliError(2, 'Invalid --model. Use a provider/model reference.');
+    const result = await client.cliConnections.verify(
+      id,
+      model ? ModelRefSchema.parse(model) : undefined,
+    );
+    writeResult(
+      json,
+      result,
+      result.ok ? `${result.message}\n` : `Verification unavailable: ${result.message}\n`,
+    );
+    return result.ok ? 0 : 1;
+  }
+  if (action === 'update') {
+    if (!id || !isCliConnectionKind(id)) throw new CliError(2, connectUsage());
+    const patch = connectUpdatePatch(flags);
+    if (Object.keys(patch).length === 0) throw new CliError(2, connectUsage());
+    const connection = await client.cliConnections.update(id, patch);
+    writeResult(json, connection, `${connectionSummaryLine(connection)}\n`);
+    return 0;
+  }
+  throw new CliError(2, connectUsage());
+}
+
+function connectUsage(): string {
+  return 'Usage: ferry connect list|refresh [kind]|verify <kind> [--model <ref>]|update <kind> [--native true|false] [--gateway true|false] [--effort <token>] [--speed standard|fast]';
+}
+
+function parseNativeBoolean(name: string, value: string | boolean): boolean {
+  if (value === true || value === 'true') return true;
+  if (value === false || value === 'false') return false;
+  throw new CliError(2, `Use --${name} true|false.`);
+}
+
+export function connectUpdatePatch(
+  flags: Record<string, string | boolean>,
+): CliConnectionSettingsPatch {
+  const patch: CliConnectionSettingsPatch = {};
+  const surfaces: { native?: boolean; gateway?: boolean } = {};
+  if (flags.native !== undefined) surfaces.native = parseNativeBoolean('native', flags.native);
+  if (flags.gateway !== undefined) surfaces.gateway = parseNativeBoolean('gateway', flags.gateway);
+  if (Object.keys(surfaces).length) patch.surfaces = surfaces;
+  const defaultOptions: { effort?: string | null; speed?: 'standard' | 'fast' } = {};
+  if (flags.effort !== undefined) {
+    const raw = stringFlag(flags.effort);
+    if (raw === undefined || raw === '' || raw === 'default') defaultOptions.effort = null;
+    else if (!CliEffortSchema.safeParse(raw).success)
+      throw new CliError(2, `Invalid --effort ${raw}. Use a raw CLI effort token.`);
+    else defaultOptions.effort = raw;
+  }
+  if (flags.speed !== undefined) {
+    const raw = stringFlag(flags.speed);
+    if (raw !== 'standard' && raw !== 'fast')
+      throw new CliError(2, 'Invalid --speed. Use standard or fast.');
+    defaultOptions.speed = raw;
+  }
+  if (Object.keys(defaultOptions).length) patch.defaultOptions = defaultOptions;
+  return patch;
+}
+
 function commandHelp(positionals: string[]): string {
   const key = positionals.slice(0, 3).join(' ');
   const helps: Record<string, string> = {
+    cloud:
+      'Usage: ferry cloud status|login [--email <email>]|logout|mode <local|cloud>|sync|migrate-keys\nManage cloud account, storage mode, synchronization, and key migration.\n',
     gateway: 'Usage: ferry gateway start|stop|status|keys ...\nManage the local Gateway.\n',
     'gateway keys':
-      'Usage: ferry gateway keys create <name> [profile] [limits] | show <id> | update <id> [limits] | list | revoke <id>\nCreate and manage Gateway keys and budgets.\n',
+      'Usage: ferry gateway keys create <name> [profile] [--allowed-models <ref,ref>] [limits] | show <id> | update <id> [--allowed-models <ref,ref>] [limits] | list | revoke <id>\nCreate and manage Gateway keys and budgets.\n',
     providers:
-      'Usage: ferry providers list|enable|disable|test ... | keys ... | routing ... | overrides ...\nManage provider keys, routing preferences, and effective overrides.\n',
+      'Usage: ferry providers list|failures [id]|resume <id>|enable|disable|test ... | keys ... | routing ... | overrides ...\nManage provider keys, routing preferences, and effective overrides.\n',
     'providers keys':
       'Usage: ferry providers keys <provider> list|add|remove|enable|disable|move\nAdd reads a hidden prompt or --stdin; secrets are never accepted as argv values.\n',
     'providers routing':
@@ -947,6 +1285,8 @@ function commandHelp(positionals: string[]): string {
       'Usage: ferry profiles list|use|roles|chain|affinity ...\nInspect and configure routing profiles.\n',
     'models map':
       'Usage: ferry models map list|set <logical-name> <provider> <upstream-id>|remove <logical-name> <provider>\nManage logical model mappings and Gateway aliases.\n',
+    connect:
+      'Usage: ferry connect list|refresh [kind]|verify <kind> [--model <ref>]|update <kind> [--native true|false] [--gateway true|false] [--effort <token>] [--speed standard|fast]\nInspect installed CLI connections, refresh discovery, verify generation, and persist opt-ins.\n',
   };
   return (
     helps[key] ?? helps[positionals.slice(0, 2).join(' ')] ?? 'Usage: ferry <command> --help\n'
@@ -971,6 +1311,7 @@ async function waitForShutdownSignal(): Promise<void> {
   });
 }
 const VALUE_FLAGS = new Set([
+  'key',
   'cwd',
   'profile',
   'data-dir',
@@ -989,6 +1330,9 @@ const VALUE_FLAGS = new Set([
   'priority',
   'weight',
   'affinity',
+  'email',
+  'effort',
+  'speed',
 ]);
 function readFlags(argv: string[]): Flags {
   const positionals: string[] = [];
@@ -1002,7 +1346,8 @@ function readFlags(argv: string[]): Flags {
     const [rawKey, inline] = token.slice(2).split('=', 2);
     const key = rawKey ?? '';
     if (inline !== undefined) values[key] = inline;
-    else if (key === 'yes-paid') values[key] = true;
+    else if (['yes-paid', 'dry-run', 'print', 'no-project', 'continue'].includes(key))
+      values[key] = true;
     else if (argv[i + 1] && !argv[i + 1]?.startsWith('--')) values[key] = argv[++i] ?? '';
     else if (VALUE_FLAGS.has(key)) throw new CliError(2, `Missing value for --${key}`);
     else values[key] = true;
@@ -1092,14 +1437,7 @@ async function quota(client: FerryClient, json: boolean) {
   const value = await client.quota.capacity();
   if (json) process.stdout.write(`${JSON.stringify(value)}\n`);
   else {
-    const count = Math.round((value.percentRemaining / 100) * 9);
-    process.stdout.write(
-      `Capacity  ${value.stepsLeftToday} steps left  ${'▰'.repeat(count)}${'▱'.repeat(9 - count)} ${value.percentRemaining}%\n`,
-    );
-    for (const reset of value.nextResets)
-      process.stdout.write(
-        `  ${reset.providerId} · ${reset.label} · ${new Date(reset.at).toLocaleString()}\n`,
-      );
+    process.stdout.write(`${formatLimits(await client.quota.limits())}\n`);
   }
   return value.stepsLeftToday === 0 ? 4 : 0;
 }
@@ -1113,22 +1451,14 @@ async function quotaWatch(client: FerryClient, json: boolean): Promise<number> {
     return quota(client, false);
   }
   let snapshot = await client.quota.capacity();
+  let limits = await client.quota.limits();
   const redraw = () => {
     if (json) {
       process.stdout.write(`${JSON.stringify({ type: 'quota.update', payload: snapshot })}\n`);
       return;
     }
     process.stdout.write('\u001b[2J\u001b[H');
-    const barCount = Math.round((snapshot.percentRemaining / 100) * 9);
-    process.stdout.write(
-      `Ferry quota · ${snapshot.stepsLeftToday} steps left · ${'▰'.repeat(barCount)}${'▱'.repeat(9 - barCount)} ${snapshot.percentRemaining}%\n`,
-    );
-    for (const reset of snapshot.nextResets) {
-      const minutes = Math.max(0, Math.ceil((Date.parse(reset.at) - Date.now()) / 60_000));
-      process.stdout.write(
-        `  ${reset.providerId} · ${reset.label} · reset in ${Math.floor(minutes / 60)}h ${minutes % 60}m\n`,
-      );
-    }
+    process.stdout.write(`Ferry quota\n${formatLimits(limits)}\n`);
     if (!json) process.stdout.write('\nPress q or Ctrl+C to exit.\n');
   };
   redraw();
@@ -1136,12 +1466,17 @@ async function quotaWatch(client: FerryClient, json: boolean): Promise<number> {
     snapshot = value;
     redraw();
   });
+  const offLimits = client.on('quota.limits.updated', (value) => {
+    limits = value;
+    if (!json) redraw();
+  });
   const timer = setInterval(redraw, 1000);
   return new Promise((resolve) => {
     const stdin = process.stdin;
     const finish = () => {
       clearInterval(timer);
       off();
+      offLimits();
       stdin.setRawMode(false);
       stdin.off('data', onData);
       stdin.pause();
@@ -1155,8 +1490,44 @@ async function quotaWatch(client: FerryClient, json: boolean): Promise<number> {
     stdin.on('data', onData);
   });
 }
-async function providers(client: FerryClient, args: string[], json = false) {
-  const [action, id] = args;
+export async function providers(client: FerryClient, args: string[], json = false) {
+  const [action, rawId] = args;
+  const id = rawId ? canonicalProviderId(rawId) : undefined;
+  if (id && providerDefinition(id)?.releaseState === 'Coming soon' && action !== 'list')
+    throw new CliError(2, `${id} is coming soon.`);
+  if (action === 'resume' && id) {
+    const provider = await client.providers.resume(ProviderIdSchema.parse(id));
+    writeResult(json, provider, `${provider.name} resumed\n`);
+    return 0;
+  }
+  if (action === 'failures') {
+    const failures = await client.providers.failures(id ? ProviderIdSchema.parse(id) : undefined);
+    const text =
+      failures.providers
+        .filter((provider) => provider.failed7d > 0 || provider.paused)
+        .map(
+          (provider) =>
+            `${provider.providerId}: ${provider.failed24h} failed in 24 h, ${provider.failed7d} in 7 d, ${provider.counted24h} counted, ${provider.consecutive} consecutive${provider.paused ? ' (paused)' : ''}\n` +
+            provider.models
+              .map(
+                (model) =>
+                  `  ${model.modelRef}: ${model.failed24h} / ${model.failed7d}${model.failing ? ' failing' : ''}\n`,
+              )
+              .join('') +
+            `  Kinds (7 d): ${Object.entries(provider.byKind)
+              .map(([kind, count]) => `${kind}: ${count}`)
+              .join(', ')}\n`,
+        )
+        .join('') +
+      failures.recent
+        .map(
+          (failure) =>
+            `${failure.at} ${failure.modelRef} ${failure.kind} ${failure.statusCode ?? '—'} ${failure.message}\n`,
+        )
+        .join('');
+    writeResult(json, failures, text || 'No failed requests.\n');
+    return 0;
+  }
   const rows = await client.providers.list();
   if (action === 'test' && id) {
     const result = await client.providers.probe(id as import('@ferry/shared').ProviderId);
@@ -1171,11 +1542,20 @@ async function providers(client: FerryClient, args: string[], json = false) {
     writeResult(json, { providerId: id, enabled: action === 'enable' }, '');
     return 0;
   }
+  const failures = await client.providers.failures();
+  const listed = rows.map((provider) => ({
+    ...provider,
+    status: provider.pausedReason ? 'paused' : provider.enabled ? 'enabled' : 'disabled',
+    failures: failures.providers.find((entry) => entry.providerId === provider.id) ?? null,
+  }));
   writeResult(
     json,
-    rows,
-    rows
-      .map((p) => `${p.enabled ? good('●') : muted('○')} ${p.id} · ${p.name} · ${p.keyStatus}`)
+    listed,
+    listed
+      .map(
+        (p) =>
+          `${p.enabled ? good('●') : muted('○')} ${p.id} · ${p.name} · ${p.status} · ${p.keyStatus} · ${p.failures?.failed24h ?? 0} failed today (${p.failures?.failed7d ?? 0} in 7 d)`,
+      )
       .join('\n') + '\n',
   );
   return 0;
@@ -1215,22 +1595,61 @@ async function oauth(
       }
       if (answer !== 'y' && answer !== 'yes') return 2;
     }
-    const off = client.on('oauth.progress', (event) => {
-      if (event.id !== id || event.type === 'success' || event.type === 'error') return;
-      const message =
-        event.type === 'open_url'
-          ? `Open ${event.url}${event.instructions ? `\n${event.instructions}` : ''}`
-          : `Enter ${event.userCode} at ${event.verificationUri}`;
-      if (json)
-        process.stdout.write(`${JSON.stringify({ type: 'oauth.progress', payload: event })}\n`);
-      else process.stderr.write(`${message}\n`);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    process.once('SIGINT', cancel);
+    process.once('SIGTERM', cancel);
+    let hidden = false;
+    const output = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        if (!hidden) process.stderr.write(chunk);
+        callback();
+      },
     });
+    const terminal = createInterface({
+      input: process.stdin,
+      output,
+      terminal: process.stdin.isTTY,
+    });
+    terminal.on('SIGINT', cancel);
+    const inputLines = process.stdin.isTTY ? null : terminal[Symbol.asyncIterator]();
     try {
-      await client.oauth.login(provider.id);
+      await runOAuthLogin(client, id, {
+        signal: controller.signal,
+        write: (message) => {
+          if (!json) process.stderr.write(`${message}\n`);
+        },
+        event: (event) => {
+          if (json)
+            process.stdout.write(`${JSON.stringify({ type: 'oauth.progress', payload: event })}\n`);
+        },
+        read: async (prompt, signal) => {
+          if (inputLines) {
+            process.stderr.write(`${prompt.message}: `);
+            const next = await inputLines.next();
+            if (next.done)
+              throw new Error(
+                'Authorization input ended. Run interactively or provide an input line for each prompt.',
+              );
+            signal.throwIfAborted();
+            return next.value;
+          }
+          hidden = prompt.kind === 'secret';
+          if (hidden) process.stderr.write(`${prompt.message}: `);
+          try {
+            return await terminal.question(hidden ? '' : `${prompt.message}: `, { signal });
+          } finally {
+            if (hidden) process.stderr.write('\n');
+            hidden = false;
+          }
+        },
+      });
       writeResult(json, { providerId: id, connected: true }, `Logged in to ${provider.name}.\n`);
       return 0;
     } finally {
-      off();
+      terminal.close();
+      process.removeListener('SIGINT', cancel);
+      process.removeListener('SIGTERM', cancel);
     }
   }
   if (action === 'logout' && id) {
@@ -1256,6 +1675,18 @@ async function oauth(
 export async function profiles(client: FerryClient, args: string[], json = false) {
   const [action, name] = args;
   const rows = await client.profiles.list();
+  if (action === 'show') {
+    const profile = rows.find(
+      (item) => item.name.toLowerCase() === (name ?? 'Auto-Free').toLowerCase() || item.id === name,
+    );
+    if (!profile) throw new CliError(2, `Profile not found: ${name ?? 'Auto-Free'}`);
+    writeResult(
+      json,
+      profile,
+      `${profile.name} · ${profile.description}\nCaveman input: ${profile.optimizers.cavemanInput}\nReply style: ${profile.optimizers.terse === 'off' ? 'normal' : profile.optimizers.terse}\n`,
+    );
+    return 0;
+  }
   if (action === 'affinity') {
     const profileName = name;
     const affinity = args[2];
@@ -1394,7 +1825,16 @@ export async function profiles(client: FerryClient, args: string[], json = false
     writeResult(json, { activeProfileId: profile.id, name: profile.name }, '');
     return 0;
   }
-  writeResult(json, rows, rows.map((p) => `${p.name} · ${p.description}`).join('\n') + '\n');
+  writeResult(
+    json,
+    rows,
+    rows
+      .map(
+        (p) =>
+          `${p.name} · ${p.description} · Caveman input: ${p.optimizers.cavemanInput} · reply: ${p.optimizers.terse === 'off' ? 'normal' : p.optimizers.terse}`,
+      )
+      .join('\n') + '\n',
+  );
   return 0;
 }
 async function skills(client: FerryClient, args: string[], json = false) {
@@ -1636,6 +2076,5 @@ async function runInit(
     return 2;
   }
   const { launchInitWizard } = await import('./init-prompt.js');
-  await launchInitWizard(client, cwd);
-  return 0;
+  return await launchInitWizard(client, cwd);
 }

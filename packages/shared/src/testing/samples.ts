@@ -45,15 +45,21 @@ const baseSettings: WorkspaceSettings = {
 };
 export const sampleWorkspaceSettings = baseSettings;
 export const sampleWorkspace: Workspace = {
+  pinned: false,
+  chatCount: 0,
+  lastActivityAt: null,
   id: workspaceId,
   name: 'Ferry',
   path: 'C:/dev/ferry',
+  trusted: true,
+  riskyRoot: false,
   gitBranch: 'main',
   language: 'ts',
   lastOpenedAt: '2026-09-23T10:00:00.000Z',
   settings: baseSettings,
 };
-export const sampleSession: Session = {
+export const sampleSession: Session & { workspaceId: Workspace['id'] } = {
+  archived: false,
   id: sessionId,
   workspaceId,
   title: 'Contract',
@@ -223,6 +229,7 @@ export const sampleUsageHistoryPoint: UsageHistoryPoint = {
 };
 export const sampleHandoffStat: HandoffStat = { reason: 'quota', count: 1 };
 export const sampleOptimizerToggles: OptimizerToggles = {
+  cavemanInput: 'off',
   terse: 'lite',
   toolOutputFilters: true,
   recoveryHandles: true,
@@ -230,6 +237,7 @@ export const sampleOptimizerToggles: OptimizerToggles = {
   rtk: false,
 };
 export const sampleProfile: Profile = {
+  routingObjective: 'balanced',
   id: profileId,
   name: 'Balanced',
   icon: 'Layers',
@@ -247,6 +255,8 @@ export const sampleProfile: Profile = {
     long_context: ['T2'],
   },
   paidAllowed: false,
+  allowSubscriptionCli: false,
+  cliDefaults: {},
   paidConfirmation: { preauthorize: false, confirmSubscriptions: false, confirmTrials: false },
   caps: { dailyUsd: null, monthlyUsd: null },
   delegationMode: 'suggest',
@@ -307,6 +317,16 @@ export const sampleOptimizerStats: OptimizerStats = {
   byOptimizer: [{ id: 'terse', name: 'Terse', enabled: true, savedTokens: 100, percent: 5 }],
 };
 export const sampleSettings: Settings = {
+  opencodeZenTransport: 'api',
+  opencodeZenCliUseFerryKey: false,
+  zenCliMigratedToShared: true,
+  providerEndpoints: {},
+  globalOptimizerOverride: false,
+  permissionRules: [],
+  logRetentionDays: 30,
+  browserPreferencesMigrated: false,
+  storageMode: 'local',
+  cloudOnboardingChoice: 'local',
   theme: 'dark',
   homeStyle: 'auto',
   fontScale: 1,
@@ -319,13 +339,28 @@ export const sampleSettings: Settings = {
   activeProfileId: profileId,
   paidCaps: { sessionUsd: null, dailyUsd: null, monthlyUsd: null },
   onboardingComplete: true,
+  onboarding: {
+    step: 0,
+    use: 'external',
+    keyId: null,
+    keyName: 'Personal API',
+    paidBackup: false,
+    budgetUsd: null,
+    verifiedRequestId: null,
+  },
   optimizers: sampleOptimizerToggles,
+  cliConnections: {},
   routing: {
+    autoPauseAfterFailedRequests: 5,
     stickySessions: true,
+    paceShortLimits: true,
+    paceMaxWaitSeconds: 30,
+    firstTokenTimeoutSeconds: 25,
     smartReliability: true,
     qualityWeight: 4,
     textToolFallbackEnabled: false,
     quotaReservations: true,
+    pinnedExhaustion: 'handover',
     cooldownReasons: true,
     gentleQuotaRamp: true,
     toolRejectionMemory: true,

@@ -1,31 +1,39 @@
+import { providerBaseUrl } from '../provider-endpoints.js';
+import { zenProvider, zenCliStatus, verifyZenCli } from '../zen-cli.js';
 import {
   ProbeResultSchema,
+  ProviderCheckOptionsSchema,
+  canonicalProviderId,
+  providerDefinition,
   ProviderKeySchema,
   ProviderIdSchema,
   ProviderSchema,
   RoutingSettingsSchema,
   QuotaObservationSchema,
-  newId,
   redactKnownSecretText,
   type Provider,
 } from '@ferry/shared';
 import { discoverProviderModels, probe, resolveProviderRequestOverrides } from '@ferry/providers';
 import { z } from 'zod';
+import { FailureOptionsSchema, ProviderFailuresSchema, newId } from '@ferry/shared';
+import { bindRequestFailures, recordRequestFailure } from '../request-failures.js';
+import { observationsFromProbe } from '@ferry/quota';
 import { rpcDomainError, type CoreHost } from '../host.js';
 import type { FerryServices } from '../services.js';
 import { invalidateSessionProviderKeyCache } from '../session-deps.js';
 import { getModelDiscovery } from './model-discovery.js';
+import { getProviderHealth } from '../provider-health.js';
 import { isCoreWindowActive, onCoreWindowActiveChange } from '../runtime-activity.js';
-import { hasUsableProviderKey } from '../services.js';
+import { hasUsableProviderKey, permitsKeylessProvider } from '../services.js';
+import { createProviderChecks } from '../provider-checks.js';
+import { getCliBroker } from '../cli-broker.js';
+import { isFreeForRouting } from '@ferry/router';
 
-const ProviderIdInput = ProviderIdSchema;
+const ProviderIdInput = ProviderIdSchema.transform((id) =>
+  ProviderIdSchema.parse(canonicalProviderId(id)),
+);
 const KeyInput = z.string().trim().min(1).max(4096);
 const EnabledInput = z.boolean();
-
-function baseUrlFor(services: FerryServices, id: string): string | undefined {
-  const envName = `FERRY_PROVIDER_BASE_URL_${id.replace(/[^a-z0-9]/gi, '_').toUpperCase()}`;
-  return services.env[envName];
-}
 
 function cooldownReasonsEnabled(services: FerryServices): boolean {
   const stored = services.settings.get('global');
@@ -38,13 +46,16 @@ function cooldownReasonsEnabled(services: FerryServices): boolean {
 
 function providerRecord(services: FerryServices, id: string): Provider {
   const limits = services.catalog.providers.find((item) => item.provider === id);
-  if (!limits) throw rpcDomainError(-32044, 'not_found', `Provider not found: ${id}`);
   const saved = services.providers.get(id);
+  if (!limits) {
+    if (saved) return ProviderSchema.parse(saved);
+    throw rpcDomainError(-32044, 'not_found', `Provider not found: ${id}`);
+  }
   const keyRef = services.providerKeys.get(id);
   const keys = services.providerKeyEntries.list(id);
   const keyStatus: Provider['keyStatus'] =
     keyRef || keys.length
-      ? keys.length && !hasUsableProviderKey(services, id)
+      ? keys.length && keys.every((key) => key.status === 'invalid')
         ? 'invalid'
         : (saved?.keyStatus ?? 'unchecked')
       : 'missing';
@@ -52,60 +63,89 @@ function providerRecord(services: FerryServices, id: string): Provider {
   const modelCount = availableModels?.length ?? 0;
   const cooldown = services.cooldowns.get(id);
   const activeCooldown = cooldown && Date.parse(cooldown.until) > services.clock.now().getTime();
-  return ProviderSchema.parse({
-    id,
-    name: limits.name,
-    tag: limits.tag,
-    keyRequired: limits.key_required ?? true,
-    ...(limits.free_plan === undefined
-      ? {}
-      : {
-          freePlan: {
-            sourceUrl: limits.free_plan.source_url,
-            models: limits.free_plan.models,
-            ...(limits.free_plan.excluded_models === undefined
-              ? {}
-              : { excludedModels: limits.free_plan.excluded_models }),
-          },
-        }),
-    billingEnabled: saved?.billingEnabled ?? false,
-    kind: limits.tag === 'subscription_cli' ? 'cli' : 'api',
-    brand: null,
-    keyStatus,
-    keyCount: keys.length || (keyRef ? 1 : 0),
-    autoDisableEnabled: saved?.autoDisableEnabled ?? true,
-    autoDisableFailureCount: saved?.autoDisableFailureCount ?? 3,
-    autoDisableFailureWindowMinutes: saved?.autoDisableFailureWindowMinutes ?? 10,
-    autoDisableStatusCodes: saved?.autoDisableStatusCodes ?? [],
-    autoDisableKeywords: saved?.autoDisableKeywords ?? [],
-    autoDisableMinutes: saved?.autoDisableMinutes ?? 60,
-    enabled:
-      saved?.enabled ?? (hasUsableProviderKey(services, id) || limits.key_required === false),
-    health: activeCooldown
-      ? 'cooldown'
-      : saved?.health === 'cooldown'
-        ? 'ok'
-        : (saved?.health ?? (keyStatus === 'invalid' ? 'auth_invalid' : 'unknown')),
-    cooldownUntil: activeCooldown ? cooldown.until : null,
-    cooldownProvenance:
-      activeCooldown && cooldownReasonsEnabled(services) ? (cooldown.provenance ?? null) : null,
-    dataUse: limits.data_use,
-    termsNote: limits.terms_note,
-    signupUrl: limits.signup_url,
-    docsUrl: limits.docs_url,
-    verifiedAt: limits.verified_at,
-    modelCount,
-    ...(availableModels ? { availableModels } : {}),
-    modelsVerifiedAt: saved?.modelsVerifiedAt ?? null,
-    discoveryFailedAt: saved?.discoveryFailedAt ?? null,
-    discoveryFailures: saved?.discoveryFailures ?? 0,
-    discoveryErrorClass: saved?.discoveryErrorClass ?? null,
-    discoveryUnsupported: saved?.discoveryUnsupported ?? false,
-    freeTierUnsupported: saved?.freeTierUnsupported ?? false,
-    excludedModelRefs: saved?.excludedModelRefs ?? [],
-    windows: services.quota.getWindows(id),
-    stepsLeftToday: services.quota.stepsLeft(id),
-  });
+  const keyCooldown = !hasUsableProviderKey(services, id)
+    ? keys
+        .filter(
+          (key) =>
+            key.enabled &&
+            key.status === 'rate_limited' &&
+            key.cooldownUntil &&
+            Date.parse(key.cooldownUntil) > services.clock.now().getTime(),
+        )
+        .map((key) => key.cooldownUntil)
+        .sort()[0]
+    : undefined;
+  return zenProvider(
+    services,
+    ProviderSchema.parse({
+      id,
+      name: limits.name,
+      tag: limits.tag,
+      keyRequired: limits.key_required ?? true,
+      ...(limits.free_plan === undefined
+        ? {}
+        : {
+            freePlan: {
+              sourceUrl: limits.free_plan.source_url,
+              models: limits.free_plan.models,
+              ...(limits.free_plan.excluded_models === undefined
+                ? {}
+                : { excludedModels: limits.free_plan.excluded_models }),
+            },
+          }),
+      billingEnabled: saved?.billingEnabled ?? false,
+      pausedReason: saved?.pausedReason ?? null,
+      autoPauseAfterFailedRequests: saved?.autoPauseAfterFailedRequests,
+      kind: limits.tag === 'subscription_cli' ? 'cli' : 'api',
+      brand: null,
+      keyStatus:
+        permitsKeylessProvider(services, id) && !keyRef && keys.length === 0
+          ? 'not_applicable'
+          : keyStatus,
+      keyCount: keys.length || (keyRef ? 1 : 0),
+      autoDisableEnabled: saved?.autoDisableEnabled ?? true,
+      autoDisableFailureCount: saved?.autoDisableFailureCount ?? 3,
+      autoDisableFailureWindowMinutes: saved?.autoDisableFailureWindowMinutes ?? 10,
+      autoDisableStatusCodes: saved?.autoDisableStatusCodes ?? [],
+      autoDisableKeywords: saved?.autoDisableKeywords ?? [],
+      autoDisableMinutes: saved?.autoDisableMinutes ?? 60,
+      enabled:
+        saved?.enabled ?? (hasUsableProviderKey(services, id) || limits.key_required === false),
+      health:
+        activeCooldown || keyCooldown
+          ? 'cooldown'
+          : saved?.health === 'cooldown'
+            ? 'ok'
+            : (saved?.health ?? (keyStatus === 'invalid' ? 'auth_invalid' : 'unknown')),
+      cooldownUntil: activeCooldown ? cooldown.until : (keyCooldown ?? null),
+      cooldownProvenance:
+        activeCooldown && cooldownReasonsEnabled(services) ? (cooldown.provenance ?? null) : null,
+      dataUse: limits.data_use,
+      termsNote: limits.terms_note,
+      signupUrl: limits.signup_url,
+      docsUrl: limits.docs_url,
+      verifiedAt: limits.verified_at,
+      modelCount,
+      ...(availableModels ? { availableModels } : {}),
+      modelsVerifiedAt: saved?.modelsVerifiedAt ?? null,
+      discoveryFailedAt: saved?.discoveryFailedAt ?? null,
+      discoveryFailures: saved?.discoveryFailures ?? 0,
+      discoveryErrorClass: saved?.discoveryErrorClass ?? null,
+      discoveryUnsupported: saved?.discoveryUnsupported ?? false,
+      freeTierUnsupported: saved?.freeTierUnsupported ?? false,
+      excludedModelRefs: saved?.excludedModelRefs ?? [],
+      windows: services.quota.getWindows(id),
+      stepsLeftToday: services.quota.stepsLeft(id),
+    }),
+  );
+}
+
+function allProviders(services: FerryServices): Provider[] {
+  const ids = new Set([
+    ...services.catalog.providers.map((provider) => provider.provider),
+    ...services.providers.list().map((provider) => provider.id),
+  ]);
+  return [...ids].map((id) => providerRecord(services, id));
 }
 
 function ensureLegacyKeyEntry(services: FerryServices, id: string) {
@@ -142,10 +182,33 @@ const probeBackoff = new WeakMap<
   Map<string, { failures: number; retryAt: number }>
 >();
 export function register(host: CoreHost, services: FerryServices): void {
+  const checks = createProviderChecks(services, (progress) => {
+    host.emit('providers.check', progress);
+  });
+  host.onShutdown(() => checks.close());
   const providerProbeBackoff =
     probeBackoff.get(services) ?? new Map<string, { failures: number; retryAt: number }>();
   probeBackoff.set(services, providerProbeBackoff);
   const modelDiscovery = getModelDiscovery(host, services);
+  const health = getProviderHealth(services);
+  bindRequestFailures(services, {
+    provider: (id) => providerRecord(services, id),
+    emit: (event, value) => {
+      host.emit(event, value);
+    },
+  });
+  const unsubscribeHealth = health.onChange((value) => {
+    host.emit('providers.health.updated', value);
+  });
+  const recoveryTimer = setInterval(() => {
+    void health.recover();
+  }, 1_000);
+  recoveryTimer.unref();
+  const discoveryTimer = setInterval(() => {
+    for (const { provider: id } of services.catalog.providers)
+      void modelDiscovery.refreshIfStale(id).catch(() => undefined);
+  }, 60_000);
+  discoveryTimer.unref();
   let healthRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
   let offlineRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
   const scheduleOfflineRecovery = () => {
@@ -244,48 +307,54 @@ export function register(host: CoreHost, services: FerryServices): void {
     scheduleHealthRecovery();
   });
   host.onStart(async () => {
-    const testProviderId = services.env.FERRY_E2E_PROVIDER_ID;
+    const testProviderIds =
+      services.env.FERRY_E2E_PROVIDER_IDS?.split(',')
+        .map((id) => id.trim())
+        .filter(Boolean) ??
+      (services.env.FERRY_E2E_PROVIDER_ID ? [services.env.FERRY_E2E_PROVIDER_ID] : []);
     const testProviderKey = services.env.FERRY_E2E_PROVIDER_KEY;
-    if (services.env.FERRY_E2E_USER_DATA_DIR && testProviderId && testProviderKey) {
-      const id = ProviderIdInput.parse(testProviderId);
-      await services.secrets.set(id, testProviderKey);
-      services.providerKeys.put({
-        id,
-        providerId: id,
-        keyringRef: id,
-        createdAt: services.clock.now().toISOString(),
-      });
-      services.providerKeyEntries.put({
-        id: `${id}:1`,
-        providerId: id,
-        keyId: '1',
-        label: 'Key 1',
-        position: 0,
-        enabled: true,
-        status: 'ok',
-        lastError: null,
-        cooldownUntil: null,
-        keyringRef: id,
-        createdAt: services.clock.now().toISOString(),
-        updatedAt: services.clock.now().toISOString(),
-      });
-      const current = providerRecord(services, id);
-      saveProvider(services, {
-        ...current,
-        enabled: true,
-        availableModels: [],
-        modelsVerifiedAt: null,
-        discoveryFailedAt: null,
-        discoveryFailures: 0,
-        discoveryErrorClass: null,
-        discoveryUnsupported: false,
-        freeTierUnsupported: false,
-        excludedModelRefs: [],
-      });
-      invalidateSessionProviderKeyCache(services, id);
-      // The bundled CLI integration fixture must be routable before its first request.
-      // The base URL is restricted to loopback while NODE_ENV=test in model discovery.
-      await modelDiscovery.refresh(id);
+    if (services.env.FERRY_E2E_USER_DATA_DIR && testProviderIds.length && testProviderKey) {
+      for (const rawId of testProviderIds) {
+        const id = ProviderIdInput.parse(rawId);
+        await services.secrets.set(id, testProviderKey);
+        services.providerKeys.put({
+          id,
+          providerId: id,
+          keyringRef: id,
+          createdAt: services.clock.now().toISOString(),
+        });
+        services.providerKeyEntries.put({
+          id: `${id}:1`,
+          providerId: id,
+          keyId: '1',
+          label: 'Key 1',
+          position: 0,
+          enabled: true,
+          status: 'ok',
+          lastError: null,
+          cooldownUntil: null,
+          keyringRef: id,
+          createdAt: services.clock.now().toISOString(),
+          updatedAt: services.clock.now().toISOString(),
+        });
+        const current = providerRecord(services, id);
+        saveProvider(services, {
+          ...current,
+          enabled: true,
+          availableModels: [],
+          modelsVerifiedAt: null,
+          discoveryFailedAt: null,
+          discoveryFailures: 0,
+          discoveryErrorClass: null,
+          discoveryUnsupported: false,
+          freeTierUnsupported: false,
+          excludedModelRefs: [],
+        });
+        invalidateSessionProviderKeyCache(services, id);
+        // The bundled CLI integration fixture must be routable before its first request.
+        // The base URL is restricted to loopback while NODE_ENV=test in model discovery.
+        await modelDiscovery.refresh(id);
+      }
     }
     services.catalog.providers.forEach(({ provider: id }) => {
       const saved = services.providers.get(id);
@@ -298,6 +367,10 @@ export function register(host: CoreHost, services: FerryServices): void {
     scheduleHealthRecovery();
   });
   host.onShutdown(async () => {
+    clearInterval(recoveryTimer);
+    clearInterval(discoveryTimer);
+    unsubscribeHealth();
+    await health.dispose();
     if (healthRecoveryTimer) clearTimeout(healthRecoveryTimer);
     if (offlineRecoveryTimer) clearTimeout(offlineRecoveryTimer);
     healthRecoveryTimer = undefined;
@@ -305,9 +378,64 @@ export function register(host: CoreHost, services: FerryServices): void {
     await modelDiscovery.dispose();
     unsubscribeWindowActivity();
   });
+  const resume = (rawId: unknown) => {
+    const id = ProviderIdInput.parse(rawId);
+    services.requestFailures.reset(id);
+    const provider = saveProvider(services, {
+      ...providerRecord(services, id),
+      enabled: true,
+      pausedReason: null,
+    });
+    host.emit('provider.updated', provider);
+    return provider;
+  };
   host.registerDomain('providers', {
+    zenCliStatus() {
+      return zenCliStatus(services);
+    },
+    async verifyZenCli(rawModel?: unknown) {
+      if (!services.providers.get('opencode'))
+        services.providers.put(providerRecord(services, 'opencode'));
+      const result = await verifyZenCli(
+        services,
+        rawModel === undefined ? undefined : z.string().min(1).parse(rawModel),
+      );
+      host.emit('provider.updated', providerRecord(services, 'opencode'));
+      invalidateSessionProviderKeyCache(services, 'opencode');
+      return result;
+    },
+    startChecks: (options: unknown) =>
+      checks.start(ProviderCheckOptionsSchema.parse(options ?? {})),
+    checkProgress: (id: unknown) => checks.progress(z.string().max(64).optional().parse(id)),
+    cancelChecks: (id: unknown) => checks.cancel(z.string().max(64).parse(id)),
+    failures(rawId?: unknown, rawOptions?: unknown) {
+      const id = rawId === undefined ? undefined : ProviderIdInput.parse(rawId);
+      if (id) providerRecord(services, id);
+      const options = FailureOptionsSchema.parse(rawOptions ?? {});
+      return ProviderFailuresSchema.parse(
+        services.requestFailures.summary(allProviders(services), services.clock.now(), id, options),
+      );
+    },
+    resume,
+    clearFailures(rawId: unknown) {
+      const id = ProviderIdInput.parse(rawId);
+      providerRecord(services, id);
+      services.requestFailures.clear(id);
+      host.emit('provider.updated', providerRecord(services, id));
+      return null;
+    },
+    health() {
+      return services.catalog.providers.map(({ provider: id }) => health.snapshot(id));
+    },
     list() {
-      return services.catalog.providers.map((entry) => providerRecord(services, entry.provider));
+      // Installed-CLI providers are appended from cached discovery; they never enter the API catalog
+      // path (no key, no probe) and stay disabled until their surface is opted in and verified.
+      return [
+        ...allProviders(services),
+        ...getCliBroker(services, (method, payload) => {
+          host.emit(method, payload);
+        }).providers(),
+      ];
     },
     async listKeys(rawId: unknown) {
       const id = ProviderIdInput.parse(rawId);
@@ -341,9 +469,17 @@ export function register(host: CoreHost, services: FerryServices): void {
     },
     async addKey(rawId: unknown, rawLabel: unknown, rawKey: unknown) {
       const id = ProviderIdInput.parse(rawId);
+      if (providerDefinition(id)?.releaseState === 'Coming soon')
+        throw new Error(`${id} is coming soon.`);
       const label = z.string().trim().min(1).max(80).parse(rawLabel);
       const key = KeyInput.parse(rawKey);
       const entries = ensureLegacyKeyEntry(services, id);
+      if (id === 'opencode' && entries.length > 0)
+        throw rpcDomainError(
+          -32045,
+          'conflict',
+          'Zen uses one account key. Replace the existing key instead of stacking keys.',
+        );
       const keyId = String(Math.max(0, ...entries.map((entry) => Number(entry.keyId) || 0)) + 1);
       const keyringRef = `${id}:${keyId}`;
       const now = services.clock.now().toISOString();
@@ -368,9 +504,10 @@ export function register(host: CoreHost, services: FerryServices): void {
       const provider = saveProvider(services, {
         ...providerRecord(services, id),
         keyStatus: 'unchecked',
-        enabled: true,
+        enabled: !providerRecord(services, id).pausedReason,
       });
       host.emit('provider.updated', provider);
+      void modelDiscovery.keyChanged(id).catch(() => undefined);
       return {
         id: keyId,
         providerId: id,
@@ -386,14 +523,42 @@ export function register(host: CoreHost, services: FerryServices): void {
     },
     async setKey(rawId: unknown, rawKey: unknown) {
       const id = ProviderIdInput.parse(rawId);
+      if (providerDefinition(id)?.releaseState === 'Coming soon')
+        throw new Error(`${id} is coming soon.`);
       const key = KeyInput.parse(rawKey);
       const current = providerRecord(services, id);
       const entries = services.providerKeyEntries.list(id);
       const primary = entries[0];
       const legacyKey = services.providerKeys.get(id);
+      const previousKey = await services.secrets.get(
+        primary?.keyringRef ?? legacyKey?.keyringRef ?? id,
+      );
+      const resetApiVerification = id === 'opencode' && previousKey !== key;
+      const resetCliVerification =
+        resetApiVerification &&
+        (services.settings.get('global') as { opencodeZenCliUseFerryKey?: boolean } | undefined)
+          ?.opencodeZenCliUseFerryKey === true;
+      const availableModels = (current.availableModels ?? []).map((model) =>
+        resetApiVerification
+          ? {
+              ...model,
+              apiAccessVerified: false,
+              ...(resetCliVerification ? { cliAccessVerified: false } : {}),
+            }
+          : model,
+      );
       const keyId = primary?.keyId ?? '1';
       const now = services.clock.now().toISOString();
       await services.secrets.set(id, key);
+      if (resetApiVerification)
+        services.models.replace(
+          id,
+          services.models.list(id).map((model) => ({
+            ...model,
+            apiAccessVerified: false,
+            ...(resetCliVerification ? { cliAccessVerified: false } : {}),
+          })),
+        );
       services.providerKeys.put({
         id,
         providerId: id,
@@ -424,11 +589,11 @@ export function register(host: CoreHost, services: FerryServices): void {
       const provider = saveProvider(services, {
         ...current,
         keyStatus: 'unchecked',
-        enabled: true,
+        enabled: !providerRecord(services, id).pausedReason,
         health: 'unknown',
         cooldownUntil: null,
-        availableModels: [],
-        modelsVerifiedAt: null,
+        availableModels,
+        modelsVerifiedAt: current.modelsVerifiedAt ?? null,
         discoveryFailedAt: null,
         discoveryFailures: 0,
         discoveryErrorClass: null,
@@ -436,9 +601,8 @@ export function register(host: CoreHost, services: FerryServices): void {
         freeTierUnsupported: false,
         excludedModelRefs: [],
       });
-      services.models.replace(id, []);
       host.emit('provider.updated', provider);
-      void modelDiscovery.refresh(id).catch(() => undefined);
+      void modelDiscovery.keyChanged(id).catch(() => undefined);
       return provider;
     },
     async removeKey(rawId: unknown) {
@@ -490,7 +654,7 @@ export function register(host: CoreHost, services: FerryServices): void {
       const provider = saveProvider(services, {
         ...current,
         keyStatus: remaining.length ? current.keyStatus : 'missing',
-        enabled: remaining.length > 0 && current.enabled,
+        enabled: (permitsKeylessProvider(services, id) || remaining.length > 0) && current.enabled,
       });
       host.emit('provider.updated', provider);
     },
@@ -554,224 +718,299 @@ export function register(host: CoreHost, services: FerryServices): void {
       host.emit('provider.updated', provider);
       return provider;
     },
-    async probe(rawId: unknown, rawKeyId?: unknown) {
-      const id = ProviderIdInput.parse(rawId);
-      const current = providerRecord(services, id);
-      const keyEntries = ensureLegacyKeyEntry(services, id);
-      const requestedKeyId = rawKeyId === undefined ? undefined : z.string().min(1).parse(rawKeyId);
-      const keyEntry = requestedKeyId
-        ? keyEntries.find((entry) => entry.keyId === requestedKeyId)
-        : (keyEntries.find((entry) => entry.enabled && entry.status !== 'invalid') ??
-          keyEntries[0]);
-      const key = keyEntry
-        ? await services.secrets.get(keyEntry.keyringRef)
-        : await services.secrets.get(services.providerKeys.get(id)?.keyringRef ?? id);
-      const backoff = providerProbeBackoff.get(id);
-      const nowMs = services.clock.now().getTime();
-      if (backoff && backoff.retryAt > nowMs) {
-        return ProbeResultSchema.parse({
-          ok: false,
-          keyValid: true,
-          latencyMs: null,
-          message: 'Provider probe paused while offline; retrying automatically.',
-          windows: [],
-          models: [],
-          errorKind: 'offline',
-        });
-      }
-      if (!key) {
-        const result = ProbeResultSchema.parse({
-          ok: false,
-          keyValid: false,
-          latencyMs: null,
-          message: 'Add an API key to test this provider',
-          windows: [],
-          models: [],
-          errorKind: 'auth',
-        });
-        saveProvider(services, { ...current, keyStatus: 'missing' });
-        return result;
-      }
-      const baseUrl = baseUrlFor(services, id);
-      const stored = services.settings.get('global');
-      const routing =
-        typeof stored === 'object' && stored !== null && 'routing' in stored
-          ? stored.routing
-          : undefined;
-      const overrides = RoutingSettingsSchema.parse(routing ?? {}).providerOverrides[id];
-      const result = ProbeResultSchema.parse(
-        await probe(id, key, {
-          ...(baseUrl ? { baseUrl } : {}),
-          overrides: resolveProviderRequestOverrides(id, overrides),
-        }),
-      );
-      if (keyEntry) {
-        const status = result.ok
-          ? 'ok'
-          : result.errorKind === 'auth'
-            ? 'invalid'
-            : result.errorKind === 'rate_limit' || result.errorKind === 'quota_exhausted'
-              ? 'rate_limited'
-              : keyEntry.status;
-        services.providerKeyEntries.put({
-          ...keyEntry,
-          status,
-          lastError: result.ok ? null : redactKnownSecretText(result.message),
-          cooldownUntil:
-            status === 'rate_limited'
-              ? (result.windows.find((window) => window.resetAt)?.resetAt ??
-                new Date(services.clock.now().getTime() + 60_000).toISOString())
-              : null,
-          updatedAt: services.clock.now().toISOString(),
-        });
-      }
-      if (result.errorKind === 'offline') {
-        const failures = (providerProbeBackoff.get(id)?.failures ?? 0) + 1;
-        providerProbeBackoff.set(id, {
-          failures,
-          retryAt: nowMs + Math.min(60_000, 2_000 * 2 ** Math.min(failures - 1, 5)),
-        });
-      } else if (result.ok) providerProbeBackoff.delete(id);
-      scheduleOfflineRecovery();
-      let discovered: Awaited<ReturnType<typeof discoverProviderModels>> = [];
-      let discoverySucceeded = false;
-      if (result.ok) {
-        try {
-          discovered = await discoverProviderModels(id, key, { ...(baseUrl ? { baseUrl } : {}) });
-          discoverySucceeded = true;
-        } catch {
-          // Preserve the previous verified list when live discovery fails.
-        }
-      }
-      const unavailableIds = new Set(result.skippedModels?.map((skipped) => skipped.model) ?? []);
-      const knownProbeModels = services.catalog.models.filter(
-        (model) =>
-          model.providerId === id &&
-          result.models.includes(model.ref.slice(id.length + 1)) &&
-          !unavailableIds.has(model.ref.slice(id.length + 1)),
-      );
-      const availableModels = (
-        discoverySucceeded && discovered.length ? discovered : knownProbeModels
-      ).filter((model) => !unavailableIds.has(model.ref.slice(id.length + 1)));
-      const persistedModels = result.ok
-        ? availableModels
-        : (current.availableModels ?? []).filter(
-            (model) => !unavailableIds.has(model.ref.slice(id.length + 1)),
-          );
-      const excludedModelRefs = new Set([
-        ...(current.excludedModelRefs ?? []),
-        ...(result.skippedModels ?? []).flatMap((item) => {
-          const model = [...services.catalog.models, ...services.models.list(id)].find(
-            (candidate) =>
-              candidate.providerId === id && candidate.ref.slice(id.length + 1) === item.model,
-          );
-          return model ? [model.ref] : [];
-        }),
-      ]);
-      for (const model of persistedModels) excludedModelRefs.delete(model.ref);
-      const now = services.clock.now().toISOString();
-      const limits = services.catalog.providers.find((item) => item.provider === id);
-      const modelRef = services.catalog.models.find((model) => model.providerId === id)?.ref;
-      const testedModel = modelRef?.slice(id.length + 1);
-      for (const window of result.windows) {
-        const definitions = limits?.windows.filter(
-          (candidate) =>
-            candidate.metric === window.metric &&
-            (candidate.scope === 'provider' || candidate.model === testedModel),
-        );
-        const targets = definitions?.length
-          ? definitions.map(
-              (definition) =>
-                `${id}:${definition.scope}:${definition.model ?? '*'}:${definition.metric}:${definition.kind}`,
-            )
-          : [window.id];
-        for (const windowId of targets) {
-          const observation = {
-            id: newId('quota'),
-            providerId: id,
-            windowId,
-            metric: window.metric,
-            ...(window.limit === null || window.remaining === null
-              ? {}
-              : { value: Math.max(0, window.limit - window.remaining) }),
-            limit: window.limit,
-            remaining: window.remaining,
-            resetAt: window.resetAt,
-            source: 'header' as const,
-            observedAt: now,
-            ...(result.errorKind === 'rate_limit' || result.errorKind === 'quota_exhausted'
-              ? { statusCode: 429 }
-              : {}),
-          };
-          const parsed = QuotaObservationSchema.safeParse(observation);
-          if (parsed.success) services.quota.observe(parsed.data);
-        }
-      }
-      const cooldownModel = modelRef ?? id;
-      if (result.errorKind === 'rate_limit' || result.errorKind === 'quota_exhausted') {
-        const cooldown = services.quota.noteFailure(
-          id,
-          cooldownModel,
-          id,
-          '429',
-          result.windows.find((window) => window.resetAt)?.resetAt ?? undefined,
-        );
-        if (cooldown.cooldownUntil)
-          services.cooldowns.put({
-            id,
-            until: cooldown.cooldownUntil,
-            ...(cooldownReasonsEnabled(services)
-              ? {
-                  provenance: result.windows.some((window) => window.resetAt)
-                    ? 'authoritative'
-                    : 'heuristic',
-                }
-              : {}),
+    probe: (rawId: unknown, rawKeyId?: unknown) =>
+      health.runProbe(async () => {
+        const id = ProviderIdInput.parse(rawId);
+        const current = providerRecord(services, id);
+        const keyEntries = ensureLegacyKeyEntry(services, id);
+        const requestedKeyId =
+          rawKeyId === undefined ? undefined : z.string().min(1).parse(rawKeyId);
+        const keyEntry = requestedKeyId
+          ? keyEntries.find((entry) => entry.keyId === requestedKeyId)
+          : (keyEntries.find((entry) => entry.enabled && entry.status !== 'invalid') ??
+            keyEntries[0]);
+        const legacyKeyRef = services.providerKeys.get(id)?.keyringRef;
+        const key = keyEntry
+          ? await services.secrets.get(keyEntry.keyringRef)
+          : legacyKeyRef
+            ? await services.secrets.get(legacyKeyRef)
+            : undefined;
+        const backoff = providerProbeBackoff.get(id);
+        const nowMs = services.clock.now().getTime();
+        if (backoff && backoff.retryAt > nowMs) {
+          return ProbeResultSchema.parse({
+            ok: false,
+            keyValid: true,
+            latencyMs: null,
+            message: 'Provider probe paused while offline; retrying automatically.',
+            windows: [],
+            models: [],
+            errorKind: 'offline',
           });
-      } else if (result.ok) {
-        services.quota.noteSuccess(id, cooldownModel, id);
-        services.cooldowns.delete(id);
-      }
-      const provider = saveProvider(services, {
-        ...current,
-        keyStatus: result.keyValid ? 'valid' : 'invalid',
-        health: result.ok
-          ? 'ok'
-          : result.errorKind === 'auth'
-            ? 'auth_invalid'
-            : services.cooldowns.get(id)
-              ? 'cooldown'
-              : 'down',
-        cooldownUntil: services.cooldowns.get(id)?.until ?? null,
-        freeTierUnsupported:
-          result.errorKind === 'unsupported_free_tier'
-            ? true
-            : result.ok
-              ? false
-              : (current.freeTierUnsupported ?? false),
-        excludedModelRefs: [...excludedModelRefs],
-        windows: services.quota.getWindows(id),
-        stepsLeftToday: services.quota.stepsLeft(id),
-        verifiedAt: result.ok
-          ? services.clock.now().toISOString().slice(0, 10)
-          : current.verifiedAt,
-        ...(result.ok || result.skippedModels?.length
-          ? {
-              availableModels: persistedModels,
-              modelsVerifiedAt: result.ok
-                ? services.clock.now().toISOString()
-                : (current.modelsVerifiedAt ?? null),
-              modelCount: persistedModels.length,
-            }
-          : {}),
-      });
-      if (result.ok) services.models.replace(id, persistedModels, now);
-      host.emit('provider.updated', provider);
-      return result;
-    },
+        }
+        if (!key && !permitsKeylessProvider(services, id)) {
+          const result = ProbeResultSchema.parse({
+            ok: false,
+            keyValid: false,
+            latencyMs: null,
+            message: 'Add an API key to test this provider',
+            windows: [],
+            models: [],
+            errorKind: 'auth',
+          });
+          saveProvider(services, { ...current, keyStatus: 'missing' });
+          return result;
+        }
+        const baseUrl = providerBaseUrl(services, id);
+        const stored = services.settings.get('global');
+        const routing =
+          typeof stored === 'object' && stored !== null && 'routing' in stored
+            ? stored.routing
+            : undefined;
+        const overrides = RoutingSettingsSchema.parse(routing ?? {}).providerOverrides[id];
+        const freeProbe = [
+          ...services.models.list(id),
+          ...services.catalog.models.filter((model) => model.providerId === id),
+        ].find((model) =>
+          isFreeForRouting(
+            current,
+            model,
+            RoutingSettingsSchema.parse(routing ?? {}).trialOptInProviders,
+          ),
+        );
+        const result = ProbeResultSchema.parse(
+          await probe(id, key ?? '', {
+            discoveryOnly: !freeProbe && !['ollama', 'lmstudio'].includes(id),
+            ...(freeProbe ? { modelRef: freeProbe.ref } : {}),
+            ...(baseUrl ? { baseUrl } : {}),
+            overrides: resolveProviderRequestOverrides(id, overrides),
+          }),
+        );
+        if (
+          ['ollama', 'lmstudio'].includes(id) &&
+          !result.ok &&
+          ['network', 'offline', 'timeout'].includes(result.errorKind ?? '')
+        )
+          result.message = `Server not running or unreachable. Start ${id === 'ollama' ? 'Ollama' : 'LM Studio'}, load a model and check the configured endpoint.`;
+        if (keyEntry) {
+          const status = result.ok
+            ? 'ok'
+            : result.errorKind === 'auth'
+              ? 'invalid'
+              : result.errorKind === 'rate_limit' || result.errorKind === 'quota_exhausted'
+                ? 'rate_limited'
+                : keyEntry.status;
+          services.providerKeyEntries.put({
+            ...keyEntry,
+            status,
+            lastError: result.ok ? null : redactKnownSecretText(result.message),
+            cooldownUntil:
+              status === 'rate_limited'
+                ? (result.windows.find((window) => window.resetAt)?.resetAt ??
+                  new Date(services.clock.now().getTime() + 60_000).toISOString())
+                : null,
+            updatedAt: services.clock.now().toISOString(),
+          });
+        }
+        if (result.errorKind === 'offline') {
+          const failures = (providerProbeBackoff.get(id)?.failures ?? 0) + 1;
+          providerProbeBackoff.set(id, {
+            failures,
+            retryAt: nowMs + Math.min(60_000, 2_000 * 2 ** Math.min(failures - 1, 5)),
+          });
+        } else if (result.ok) providerProbeBackoff.delete(id);
+        scheduleOfflineRecovery();
+        let discovered: Awaited<ReturnType<typeof discoverProviderModels>> = [];
+        const previousModels = new Map(services.models.list(id).map((model) => [model.ref, model]));
+        let discoverySucceeded = false;
+        if (result.ok) {
+          try {
+            discovered = await discoverProviderModels(id, key ?? '', {
+              ...(baseUrl ? { baseUrl } : {}),
+            });
+            discovered = discovered.map((model) => ({
+              ...model,
+              apiAccessVerified: previousModels.get(model.ref)?.apiAccessVerified ?? false,
+              cliAccessVerified: previousModels.get(model.ref)?.cliAccessVerified ?? false,
+              verified: true,
+              verifiedAt: services.clock.now().toISOString(),
+            }));
+            discoverySucceeded = true;
+            health.tracker.discovered(id);
+          } catch {
+            // Preserve the previous verified list when live discovery fails.
+          }
+        }
+        const unavailableIds = new Set(result.skippedModels?.map((skipped) => skipped.model) ?? []);
+        const knownProbeModels = services.catalog.models.filter(
+          (model) =>
+            model.providerId === id &&
+            result.models.includes(model.ref.slice(id.length + 1)) &&
+            !unavailableIds.has(model.ref.slice(id.length + 1)),
+        );
+        const availableModels = (
+          discoverySucceeded
+            ? discovered
+            : current.discoveryUnsupported
+              ? knownProbeModels.map((model) => ({ ...model, verified: false, verifiedAt: null }))
+              : services.models.list(id)
+        )
+          .filter((model) => !unavailableIds.has(model.ref.slice(id.length + 1)))
+          .map((model) =>
+            result.ok && result.usedModel === model.ref.slice(id.length + 1)
+              ? { ...model, apiAccessVerified: true }
+              : model,
+          );
+        const persistedModels = result.ok
+          ? availableModels
+          : (current.availableModels ?? []).filter(
+              (model) => !unavailableIds.has(model.ref.slice(id.length + 1)),
+            );
+        const excludedModelRefs = new Set([
+          ...(current.excludedModelRefs ?? []),
+          ...(result.skippedModels ?? []).flatMap((item) => {
+            const model = [...services.catalog.models, ...services.models.list(id)].find(
+              (candidate) =>
+                candidate.providerId === id && candidate.ref.slice(id.length + 1) === item.model,
+            );
+            return model ? [model.ref] : [];
+          }),
+        ]);
+        if (discoverySucceeded)
+          for (const model of persistedModels) excludedModelRefs.delete(model.ref);
+        const now = services.clock.now().toISOString();
+        const limits = services.catalog.providers.find((item) => item.provider === id);
+        const modelRef = services.catalog.models.find((model) => model.providerId === id)?.ref;
+        const observedModel = result.usedModel
+          ? result.usedModel.startsWith(id + '/')
+            ? result.usedModel
+            : id + '/' + result.usedModel
+          : modelRef;
+        for (const observation of observationsFromProbe({
+          providerId: id,
+          modelRef: observedModel,
+          windows: result.windows,
+          definitions: limits?.windows ?? [],
+          source: id === 'openrouter' ? 'endpoint' : 'header',
+          observedAt: now,
+        }))
+          services.quota.observe(QuotaObservationSchema.parse(observation));
+        const cooldownModel = modelRef ?? id;
+        if (result.errorKind === 'rate_limit' || result.errorKind === 'quota_exhausted') {
+          const cooldown = services.quota.noteFailure(
+            id,
+            cooldownModel,
+            keyEntry?.keyId ?? id,
+            '429',
+            result.windows.find((window) => window.resetAt)?.resetAt ?? undefined,
+          );
+          if (cooldown.cooldownUntil && !keyEntry)
+            services.cooldowns.put({
+              id,
+              until: cooldown.cooldownUntil,
+              ...(cooldownReasonsEnabled(services)
+                ? {
+                    provenance: result.windows.some((window) => window.resetAt)
+                      ? 'authoritative'
+                      : 'heuristic',
+                  }
+                : {}),
+            });
+        } else if (result.ok) {
+          services.quota.noteSuccess(id, cooldownModel, keyEntry?.keyId ?? id);
+          services.cooldowns.delete(id);
+        }
+        const usableKey =
+          !permitsKeylessProvider(services, id) && hasUsableProviderKey(services, id);
+        const rateLimited =
+          result.errorKind === 'rate_limit' || result.errorKind === 'quota_exhausted';
+        const keyCooldown =
+          rateLimited && !usableKey
+            ? (services.providerKeyEntries
+                .list(id)
+                .map((entry) => entry.cooldownUntil)
+                .filter((until): until is string => until !== null)
+                .sort()[0] ?? null)
+            : null;
+        const latest = providerRecord(services, id);
+        const provider = saveProvider(services, {
+          ...current,
+          enabled: latest.enabled,
+          pausedReason: latest.pausedReason,
+          keyStatus: result.keyValid || hasUsableProviderKey(services, id) ? 'valid' : 'invalid',
+          health: result.ok
+            ? 'ok'
+            : result.errorKind === 'auth'
+              ? usableKey
+                ? 'ok'
+                : 'auth_invalid'
+              : rateLimited
+                ? usableKey
+                  ? 'ok'
+                  : 'cooldown'
+                : services.cooldowns.get(id)
+                  ? 'cooldown'
+                  : 'down',
+          cooldownUntil: services.cooldowns.get(id)?.until ?? keyCooldown,
+          freeTierUnsupported:
+            result.errorKind === 'unsupported_free_tier'
+              ? true
+              : result.ok
+                ? false
+                : (current.freeTierUnsupported ?? false),
+          excludedModelRefs: [...excludedModelRefs],
+          windows: services.quota.getWindows(id),
+          stepsLeftToday: services.quota.stepsLeft(id),
+          verifiedAt: result.ok
+            ? services.clock.now().toISOString().slice(0, 10)
+            : current.verifiedAt,
+          ...(result.ok || result.skippedModels?.length
+            ? {
+                availableModels: persistedModels,
+                modelsVerifiedAt: discoverySucceeded
+                  ? services.clock.now().toISOString()
+                  : (current.modelsVerifiedAt ?? null),
+                modelCount: persistedModels.length,
+              }
+            : {}),
+        });
+        if (result.ok) services.models.replace(id, persistedModels, now);
+        health.record({
+          providerId: id,
+          keyId: keyEntry?.id ?? id,
+          success: result.ok,
+          latencyMs: result.latencyMs ?? 0,
+          status: result.ok
+            ? 200
+            : result.errorKind === 'auth'
+              ? 401
+              : result.errorKind === 'rate_limit' || result.errorKind === 'quota_exhausted'
+                ? 429
+                : result.errorKind === 'model_not_found'
+                  ? 404
+                  : 503,
+          message: result.message,
+          retryAfter: result.windows.find((window) => window.resetAt)?.resetAt ?? undefined,
+        });
+        host.emit('provider.updated', provider);
+        if (!result.ok && result.errorKind === 'auth')
+          recordRequestFailure(services, {
+            providerId: id,
+            modelRef: `${id}/${result.usedModel ?? 'probe'}`,
+            keyId: keyEntry?.id ?? null,
+            requestId: newId('probe'),
+            sessionId: null,
+            source: 'probe',
+            kind: 'auth',
+            statusCode: null,
+            message: result.message,
+          });
+        return result;
+      }),
     setEnabled(rawId: unknown, rawEnabled: unknown) {
       const id = ProviderIdInput.parse(rawId);
       const enabled = EnabledInput.parse(rawEnabled);
+      if (enabled) return resume(id);
       const current = providerRecord(services, id);
       const provider = saveProvider(services, { ...current, enabled });
       host.emit('provider.updated', provider);

@@ -7,15 +7,32 @@ import {
   runCommand,
   buildRepoMap,
   ShadowCheckpoints,
+  checkPage,
+  CheckPageSchema,
 } from '@ferry/workspace';
-import type { MessagePart, PermissionMode, TaskRecord, ToolOutput } from '@ferry/shared';
-import { CheckpointIdSchema, newId, PartIdSchema } from '@ferry/shared';
+import type { MessagePart, ModelInfo, PermissionMode, TaskRecord, ToolOutput } from '@ferry/shared';
+import {
+  CheckpointIdSchema,
+  newId,
+  PartIdSchema,
+  PlanItemSchema,
+  refinePlan,
+  modelAcceptsImages,
+} from '@ferry/shared';
 import type { PermissionRule } from '@ferry/workspace';
 import { detectOutputKind, estimateTokens } from '@ferry/optimizer';
+
+export class ToolPermissionDeniedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ToolPermissionDeniedError';
+  }
+}
 
 export interface ToolContext {
   signal: AbortSignal;
   task: TaskRecord;
+  model?: ModelInfo;
 }
 
 export interface AgentTool {
@@ -49,8 +66,10 @@ export interface ToolRegistryOptions {
   stepNumber?: () => number;
   dataDir: string;
   permissionMode: PermissionMode;
+  rewriteCommand?: (command: string) => string;
   permissionRules?: PermissionRule[];
   onPart(part: MessagePart): void;
+  onCheckpointCreated?(checkpointId: string, label: string): void;
   onOptimizerEvent?(event: {
     kind: string;
     beforeTokens: number;
@@ -101,16 +120,33 @@ const CommandSchema = z.object({
 });
 const PlanSchema = z.object({
   items: z.array(
-    z.object({
+    PlanItemSchema.extend({
       id: z.string().default(''),
-      text: z.string(),
-      status: z.enum(['todo', 'doing', 'done', 'blocked']).default('todo'),
+      status: PlanItemSchema.shape.status.default('pending'),
     }),
   ),
 });
 const DecisionSchema = z.object({ text: z.string(), why: z.string() });
 const ReadOutputSchema = z.object({ handle: z.string() });
 const RepoMapSchema = z.object({ tokenBudget: z.number().int().min(200).max(1200).optional() });
+
+function touchedPathsForMutation(name: string, args: unknown): string[] {
+  if (typeof args !== 'object' || args === null) return [];
+  const input = args as Record<string, unknown>;
+  if (name === 'apply_patch' && typeof input.patch === 'string') {
+    const paths = new Set<string>();
+    for (const line of input.patch.split(/\r?\n/)) {
+      if (line.startsWith('--- ') && line.slice(4) !== '/dev/null')
+        paths.add(line.slice(4).replace(/^a\//, ''));
+      else if (line.startsWith('+++ ') && line.slice(4) !== '/dev/null')
+        paths.add(line.slice(4).replace(/^b\//, ''));
+    }
+    return [...paths];
+  }
+  return [input.path, input.from, input.to].filter(
+    (candidate): candidate is string => typeof candidate === 'string',
+  );
+}
 
 export function createWorkspaceTools(options: ToolRegistryOptions): {
   tools: AgentTool[];
@@ -123,6 +159,24 @@ export function createWorkspaceTools(options: ToolRegistryOptions): {
     if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
   };
   const defs: AgentTool[] = [
+    {
+      name: 'check_page',
+      title:
+        'Check a web page in a headless browser. target: the workspace path of the .html file, e.g. "blog.html" (opened directly, no server needed), or a localhost URL',
+      schema: CheckPageSchema,
+      permission: {
+        path: (a) => {
+          const target = CheckPageSchema.parse(a).target;
+          return /^https?:/i.test(target) ? undefined : target;
+        },
+      },
+      execute: (a, c) =>
+        checkPage(workspace.jail, a, {
+          dataDir: options.dataDir,
+          sessionId: options.sessionId,
+          signal: c.signal,
+        }),
+    },
     {
       name: 'read_file',
       title: 'Read file',
@@ -188,11 +242,15 @@ export function createWorkspaceTools(options: ToolRegistryOptions): {
       schema: PlanSchema,
       execute: (a, c) => {
         const input = PlanSchema.parse(a);
+        const plan = refinePlan(
+          c.task.plan,
+          input.items.map((item, i) => ({ ...item, id: item.id || `plan_${String(i + 1)}` })),
+        );
         options.updateTask({
           ...c.task,
-          plan: input.items.map((item, i) => ({ ...item, id: item.id || `plan_${String(i + 1)}` })),
+          plan,
         });
-        return input.items;
+        return plan;
       },
     },
     {
@@ -225,7 +283,11 @@ export function createWorkspaceTools(options: ToolRegistryOptions): {
       ...definition,
       execute: async (raw: unknown, context: ToolContext) => {
         checkAbort(context.signal);
-        const args = definition.schema.parse(raw);
+        let args: unknown = definition.schema.parse(raw);
+        if (definition.name === 'run_command' && options.rewriteCommand) {
+          const parsed = CommandSchema.parse(args);
+          args = { ...parsed, command: options.rewriteCommand(parsed.command) };
+        }
         const path = definition.permission?.path?.(args);
         const command = definition.permission?.command?.(args);
         const commandArgs = definition.name === 'run_command' ? CommandSchema.parse(args) : null;
@@ -249,7 +311,16 @@ export function createWorkspaceTools(options: ToolRegistryOptions): {
             workspace: options.workspace,
           },
         );
-        if (decision.decision === 'deny') throw new Error(decision.reason);
+        if (decision.decision === 'deny') {
+          // A model can repair unsupported command options. This is distinct from
+          // an access denial or a user's refusal, which must remain terminal intent.
+          if (
+            decision.reason ===
+            'Non-default command execution options are not allowed in full-auto mode'
+          )
+            throw new Error(decision.reason);
+          throw new ToolPermissionDeniedError(decision.reason);
+        }
         if (decision.decision === 'ask' && options.permissionMode !== 'full_auto') {
           const part = {
             type: 'approval_request' as const,
@@ -282,7 +353,8 @@ export function createWorkspaceTools(options: ToolRegistryOptions): {
             throw error;
           }
           options.onPart({ ...part, state: response });
-          if (response === 'denied') throw new Error('User denied this tool call');
+          if (response === 'denied')
+            throw new ToolPermissionDeniedError('User denied this tool call');
         }
         if (actionTool === 'list_dir' || actionTool === 'read_file') {
           const key = `${actionTool}:${JSON.stringify(args)}`;
@@ -319,13 +391,18 @@ export function createWorkspaceTools(options: ToolRegistryOptions): {
           };
           return { value: result, output };
         }
-        if (definition.mutates) {
-          const id = await checkpoints.snapshot(`Before ${definition.title}`);
+        if (definition.mutates && definition.name !== 'run_command') {
+          const label = `Before ${definition.title}`;
+          const id = await checkpoints.snapshot(
+            label,
+            touchedPathsForMutation(definition.name, args),
+          );
+          options.onCheckpointCreated?.(id, label);
           options.onPart({
             type: 'checkpoint',
             id: PartIdSchema.parse(newId('part')),
             checkpointId: CheckpointIdSchema.parse(id),
-            label: `Before ${definition.title}`,
+            label,
           });
         }
         const value = await original(args, context);
@@ -351,6 +428,23 @@ export function createWorkspaceTools(options: ToolRegistryOptions): {
           filteredTokens: estimateTokens(filtered.text),
           recoveryHandle: filtered.recoveryHandle ?? null,
         };
+        if (
+          definition.name === 'check_page' &&
+          modelAcceptsImages(context.model) &&
+          typeof value === 'object' &&
+          value !== null &&
+          'screenshots' in value
+        ) {
+          const { readFile } = await import('node:fs/promises');
+          const paths = (value as { screenshots: string[] }).screenshots;
+          output.images = await Promise.all(
+            paths.map(async (filePath) => ({
+              path: filePath,
+              data: (await readFile(filePath)).toString('base64'),
+              mimeType: 'image/png' as const,
+            })),
+          );
+        }
         options.onOptimizerEvent?.({
           kind:
             definition.name === 'read_file'

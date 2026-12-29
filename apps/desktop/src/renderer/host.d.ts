@@ -6,6 +6,7 @@ declare global {
       displayName: string;
       versions: { app: string; electron: string };
       getAppInfo(): Promise<{ version: string; dataDir: string }>;
+      relaunch(): Promise<void>;
       channel: string;
       commit: string;
       e2eDiagnosticsEnabled?: boolean;
@@ -27,6 +28,14 @@ declare global {
       downloadUpdate(): Promise<import('../main/update-state.js').UpdateSnapshot>;
       onUpdateState(
         handler: (state: import('../main/update-state.js').UpdateSnapshot) => void,
+      ): () => void;
+      getShellPreferences(): Promise<import('../main/desktop-shell.js').ShellPreferences>;
+      setShellPreferences(
+        patch: Partial<import('../main/desktop-shell.js').ShellPreferences>,
+      ): Promise<import('../main/desktop-shell.js').ShellPreferences>;
+      notify(input: import('../main/desktop-shell.js').ShellNotification): Promise<boolean>;
+      onShellCommand(
+        handler: (command: import('../main/desktop-shell.js').ShellCommand) => void,
       ): () => void;
       onOpenWorkspace(handler: (path: string) => void): () => void;
       isWindowBackgrounded(): boolean;

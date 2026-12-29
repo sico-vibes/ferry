@@ -1,3 +1,5 @@
+import { sessionWorkspace } from '../session-workspace.js';
+import { delegationClientStatus } from '../delegation-client-status.js';
 import {
   decide,
   detectAcpAgents,
@@ -11,13 +13,21 @@ import {
   RunIdSchema,
   SessionIdSchema,
   newId,
+  newTraceId,
+  newSpanId,
   isProtectedWorkspacePath,
   type DelegationRun,
   type RunId,
   type Workspace,
   type GateResult,
+  type TraceContext,
 } from '@ferry/shared';
-import { WorkspaceJail, ShadowCheckpoints, runCommand } from '@ferry/workspace';
+import {
+  WorkspaceJail,
+  ShadowCheckpoints,
+  isRiskyWorkspaceRoot,
+  runCommand,
+} from '@ferry/workspace';
 import { loadProjectConfig } from '@ferry/config';
 import { CheckpointIdSchema } from '@ferry/shared';
 import { canonicalPathKey } from '@ferry/shared/node-paths';
@@ -37,12 +47,48 @@ const DecisionSchema = z.enum(['accepted', 'rejected', 'rework']);
 
 export function register(host: CoreHost, services: FerryServices): void {
   const handles = new Map<string, DelegationHandle>();
+  const traceByRun = new Map<string, TraceContext>();
+  const finishedTraceStatuses = new Map<string, Set<string>>();
+  const logTraceEvent = (
+    runId: string,
+    event: string,
+    level: 'info' | 'warn' | 'error',
+    data: Record<string, unknown>,
+  ) => {
+    const trace = traceByRun.get(runId);
+    if (!trace) return;
+    services.telemetry.log({
+      id: newId('evt'),
+      ts: services.clock.now().toISOString(),
+      level,
+      source: 'delegate',
+      event,
+      session_id: trace.sessionId,
+      trace_id: trace.traceId,
+      span_id: trace.spanId,
+      parent_span_id: trace.parentSpanId,
+      device_id: trace.deviceId,
+      app_version: trace.appVersion,
+      data: { delegation_id: runId, ...data },
+    });
+  };
+  const logFinished = (run: DelegationRun) => {
+    if (run.status === 'running') return;
+    const seen = finishedTraceStatuses.get(run.id) ?? new Set<string>();
+    if (seen.has(run.status)) return;
+    seen.add(run.status);
+    finishedTraceStatuses.set(run.id, seen);
+    logTraceEvent(run.id, 'delegation.finished', run.status === 'failed' ? 'error' : 'info', {
+      status: run.status,
+      response: run.finalMessage ?? '',
+      decision: run.decision,
+    });
+  };
   const workspaceForSession = (raw: unknown) => {
     const sessionId = SessionIdSchema.parse(raw);
     const session = services.sessions.get(sessionId);
     if (!session) throw rpcDomainError(-32044, 'not_found', `Session not found: ${sessionId}`);
-    const workspace = services.workspaces.get(session.workspaceId);
-    if (!workspace) throw rpcDomainError(-32044, 'not_found', 'Session workspace is unavailable');
+    const workspace = sessionWorkspace(services, session);
     return { sessionId, session, workspace };
   };
   const laneRead = async (workspacePath: string) => {
@@ -116,8 +162,16 @@ export function register(host: CoreHost, services: FerryServices): void {
     return parsed;
   };
   host.registerDomain('delegation', {
+    clients: (checkAuth: unknown) =>
+      delegationClientStatus(
+        services.env,
+        services.delegations.list(),
+        z.boolean().parse(checkAuth ?? false),
+      ),
     async detectAgents() {
-      return (await detectAcpAgents()).map((agent) => AcpAgentDetectionSchema.parse(agent));
+      return (await detectAcpAgents({ environment: services.env })).map((agent) =>
+        AcpAgentDetectionSchema.parse(agent),
+      );
     },
     async lanes() {
       const workspace = services.workspaces.list()[0];
@@ -155,6 +209,13 @@ export function register(host: CoreHost, services: FerryServices): void {
     async start(rawInput: unknown) {
       const input = StartSchema.parse(rawInput);
       const { sessionId, workspace } = workspaceForSession(input.sessionId);
+      if (!workspace.trusted)
+        throw rpcDomainError(
+          -32046,
+          'workspace_untrusted',
+          'Trust this workspace before using tools',
+        );
+      const parentTrace = services.activeTraceContexts.get(sessionId);
       const read = await laneRead(workspace.path);
       const lane = read.lanes.find((candidate) => candidate.name === input.lane);
       if (!lane) throw rpcDomainError(-32044, 'not_found', `Lane not found: ${input.lane}`);
@@ -168,7 +229,14 @@ export function register(host: CoreHost, services: FerryServices): void {
         );
       const jail = new WorkspaceJail(workspace.path);
       const shadow = new ShadowCheckpoints(jail, services.paths.home);
-      const beforeId = await shadow.snapshot(`Before delegation ${input.lane}`);
+      const beforeId = isRiskyWorkspaceRoot(workspace.path)
+        ? null
+        : await shadow.snapshot(`Before delegation ${input.lane}`);
+      if (!beforeId)
+        services.logger.warn(
+          { workspaceId: workspace.id, path: workspace.path },
+          'Skipping delegation checkpoint for a risky workspace root',
+        );
       const gatePlan = await configuredGatePlan(workspace);
       const delegationBrief = briefWithGates(input.brief, gatePlan.commands);
 
@@ -191,15 +259,34 @@ export function register(host: CoreHost, services: FerryServices): void {
         usage: null,
         decision: null,
       });
-      const checkpoint = {
-        id: beforeId,
+      traceByRun.set(runId, {
+        traceId: parentTrace?.traceId ?? newTraceId(),
+        spanId: newSpanId(),
+        ...(parentTrace?.spanId ? { parentSpanId: parentTrace.spanId } : {}),
         sessionId,
-        label: `Before delegation ${input.lane}`,
-        createdAt: now,
-        fileCount: 0,
-      };
-      services.checkpoints.put({ ...checkpoint, id: CheckpointIdSchema.parse(checkpoint.id) });
+        deviceId: services.deviceId,
+        appVersion: services.env.FERRY_RELEASE_VERSION ?? '0.9.0',
+      });
+      if (beforeId) {
+        const checkpoint = {
+          id: beforeId,
+          sessionId,
+          label: `Before delegation ${input.lane}`,
+          createdAt: now,
+          fileCount: 0,
+        };
+        services.checkpoints.put({ ...checkpoint, id: CheckpointIdSchema.parse(checkpoint.id) });
+        logTraceEvent(runId, 'checkpoint.created', 'info', {
+          checkpoint_id: checkpoint.id,
+          label: checkpoint.label,
+        });
+      }
       publish(initial);
+      logTraceEvent(runId, 'delegation.started', 'info', {
+        lane: lane.name,
+        implementer: lane.implementer,
+        prompt: delegationBrief,
+      });
       const handle = startDelegation({
         runId,
         sessionId,
@@ -244,6 +331,7 @@ export function register(host: CoreHost, services: FerryServices): void {
           return handle;
         },
         checkpointDiff: async () => {
+          if (!beforeId) return [];
           const diff = await shadow.diff(beforeId);
           return (diff.match(/^diff --git a\/(.+?) b\//gm) ?? []).map((line) => ({
             path: line.replace(/^diff --git a\/(.+?) b\/.*/, '$1'),
@@ -271,9 +359,14 @@ export function register(host: CoreHost, services: FerryServices): void {
             ...(gateResults.some((result) => !result.ok) ? { status: 'failed' } : {}),
           });
           publish(updated);
+          logFinished(updated);
         })
         .catch((error: unknown) => {
           services.logger.error({ err: error, runId }, 'Delegation completion failed');
+          logTraceEvent(runId, 'delegation.finished', 'error', {
+            status: 'failed',
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
       return initial;
     },
@@ -321,7 +414,9 @@ export function register(host: CoreHost, services: FerryServices): void {
           },
         },
       );
-      return publish(updated);
+      const published = publish(updated);
+      logFinished(published);
+      return published;
     },
   });
 }

@@ -4,6 +4,7 @@ import {
   SessionSchema,
   TaskRecordSchema,
   newId,
+  taskGoal,
   type Message,
   type Session,
   type TaskRecord,
@@ -19,7 +20,7 @@ export interface SessionRepositories {
 }
 
 export interface CreateSessionInput {
-  workspaceId: WorkspaceId;
+  workspaceId?: WorkspaceId | null | undefined;
   profileId: Session['profileId'];
   modelRef?: Session['modelRef'];
   prompt: string;
@@ -38,7 +39,7 @@ export class SessionStore {
     const now = (input.now ?? new Date()).toISOString();
     const session = SessionSchema.parse({
       id: newId('session'),
-      workspaceId: input.workspaceId,
+      workspaceId: input.workspaceId ?? null,
       title: input.title ?? fallbackTitle(input.prompt),
       preview: input.prompt.slice(0, 160),
       profileId: input.profileId,
@@ -51,7 +52,7 @@ export class SessionStore {
     });
     const task = TaskRecordSchema.parse({
       sessionId: session.id,
-      goal: input.prompt,
+      goal: taskGoal(input.prompt),
       plan: [],
       decisions: [],
       touchedFiles: [],
@@ -83,10 +84,10 @@ export class SessionStore {
     return { session, messages, taskRecord };
   }
 
-  list(workspaceId: WorkspaceId): Session[] {
+  list(workspaceId?: WorkspaceId | null): Session[] {
     return this.repositories.sessions
       .list()
-      .filter((session) => session.workspaceId === workspaceId)
+      .filter((session) => (session.workspaceId ?? null) === (workspaceId ?? null))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
@@ -98,9 +99,10 @@ export class SessionStore {
     now = new Date(),
     agentRole?: Message['agentRole'],
   ): Message {
-    const previousTime = this.repositories.messages
+    const previousMessages = this.repositories.messages
       .list()
-      .filter((entry) => entry.sessionId === sessionId)
+      .filter((entry) => entry.sessionId === sessionId);
+    const previousTime = previousMessages
       .map((entry) => Date.parse(entry.createdAt))
       .reduce((latest, value) => Math.max(latest, value), 0);
     const at = Math.max(now.getTime(), previousTime + (previousTime ? 1 : 0));
@@ -114,6 +116,11 @@ export class SessionStore {
       parts,
     });
     this.repositories.messages.put(message);
+    if (role === 'user' && !previousMessages.some((entry) => entry.role === 'user')) {
+      const task = this.repositories.tasks.get(sessionId);
+      const request = parts.find((part) => part.type === 'text')?.text;
+      if (task && request !== undefined) this.saveTask({ ...task, goal: taskGoal(request) });
+    }
     const session = this.repositories.sessions.get(sessionId);
     if (session) {
       this.repositories.sessions.put({

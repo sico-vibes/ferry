@@ -6,6 +6,7 @@ import {
   ProbeResultSchema,
   RawCallObservationSchema,
   UsageRecordSchema,
+  ProviderRequestOverridesSchema,
   type RawCallObservation,
 } from '@ferry/shared';
 import { FakeOpenAIServer, FakeProviderServer } from '@ferry/testkit';
@@ -26,6 +27,28 @@ afterEach(async () => {
 });
 
 describe('provider adapters', () => {
+  it('reports the post-override upstream model while retaining the requested model', async () => {
+    const observations: RawCallObservation[] = [];
+    let body = '';
+    const fetcher = createObservedFetch(
+      (value) => observations.push(value),
+      { providerId: 'openai', model: 'requested/model' },
+      (_input, init) => {
+        body = typeof init?.body === 'string' ? init.body : '';
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      },
+      { ...ProviderRequestOverridesSchema.parse({}), forceParams: { model: 'upstream-x' } },
+    );
+    await fetcher('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ model: 'original', messages: [] }),
+    });
+    expect(JSON.parse(body)).toMatchObject({ model: 'upstream-x' });
+    expect(observations[0]).toMatchObject({
+      requestedModel: 'requested/model',
+      upstreamModel: 'upstream-x',
+    });
+  });
   it('applies catalog and user request overrides and remaps quota errors for routing', async () => {
     let sentBody: Record<string, unknown> = {};
     let sentHeaders = new Headers();
@@ -123,6 +146,24 @@ describe('provider adapters', () => {
     expect(fake.requests[0]?.body).toMatchObject({ model: 'nvidia/nemotron-3-super-120b' });
   });
 
+  it('sends Gateway internal tokens only in the internal header and uses the configured route model', async () => {
+    const fake = await new FakeOpenAIServer().start();
+    servers.push(fake);
+    const model = createLanguageModel(ModelRefSchema.parse('gateway/key-test'), {
+      apiKey: 'internal-token-must-not-be-a-bearer-key',
+      providerId: 'gateway',
+      modelName: 'ferry/auto-free',
+      baseUrl: `${fake.baseUrl}/v1`,
+      headers: { 'x-ferry-internal-token': 'internal-token-must-not-be-a-bearer-key' },
+    });
+    await streamText({ model, prompt: 'hello' }).text;
+    expect(fake.requests[0]?.body).toMatchObject({ model: 'ferry/auto-free' });
+    expect(fake.requests[0]?.headers['x-ferry-internal-token']).toBe(
+      'internal-token-must-not-be-a-bearer-key',
+    );
+    expect(fake.requests[0]?.headers.authorization).toBeUndefined();
+  }, 30_000);
+
   it('uses a configured Gemini base URL for API requests', async () => {
     let requestedUrl = '';
     const model = createLanguageModel(ModelRefSchema.parse('gemini/gemini-2.5-flash'), {
@@ -205,6 +246,28 @@ describe('provider adapters', () => {
     expect(parts.some((part) => part.type === 'tool-call')).toBe(true);
     expect(fake.requests[0]?.url).toContain('/v1/chat/completions');
   });
+
+  it('keeps the authorized route and output cap despite provider transport overrides', async () => {
+    const fake = await new FakeOpenAIServer().start();
+    servers.push(fake);
+    await streamProviderChat({
+      model: ModelRefSchema.parse('custom/free-model'),
+      apiKey: 'fixture-key',
+      baseUrl: `${fake.baseUrl}/v1`,
+      messages: [{ role: 'user', content: 'Hello' }],
+      maxTokens: 32,
+      overrides: {
+        ...ProviderRequestOverridesSchema.parse({}),
+        stripParams: ['model', 'max_tokens'],
+        forceParams: { model: 'paid-model', max_tokens: 9999, temperature: 0.2 },
+      },
+    });
+    expect(fake.requests[0]?.body).toMatchObject({
+      model: 'free-model',
+      max_tokens: 32,
+      temperature: 0.2,
+    });
+  }, 30_000);
 
   it('sends instructions outside the SDK messages field and requests streaming usage', async () => {
     const fake = await new FakeOpenAIServer({

@@ -243,8 +243,11 @@ describe('live eval harness helpers', () => {
     try {
       await client.hello;
       await client.providers.setKey(ProviderIdSchema.parse('groq'), 'fake-eval-key');
-      for (const provider of await client.providers.list())
+      for (const provider of await client.providers.list()) {
+        // Installed-CLI providers are keyless and are not part of this API-provider fixture.
+        if (provider.keyRequired === false) continue;
         await client.providers.setEnabled(provider.id, provider.id === 'groq');
+      }
       const autoFreeProfile = (await client.profiles.list()).find(
         (profile) => profile.name === 'Auto-Free',
       );
@@ -326,7 +329,8 @@ describe('live eval harness helpers', () => {
     ]);
     expect(output.text).toContain('Results:');
     expect(output.reportExitMs).toBeLessThan(5000);
-    expect(output.code).toBe(0);
+    expect(output.code, output.text).toBe(0);
+    expect(server.requests.some(({ url }) => url.endsWith('/chat/completions'))).toBe(true);
     await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
   }, 30_000);
 

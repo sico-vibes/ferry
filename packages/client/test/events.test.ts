@@ -20,6 +20,7 @@ import {
   sampleSettings,
 } from '@ferry/shared/testing';
 import type { FerryClient } from '../src/ferry-client.js';
+import type { CloudStatus } from '../src/ferry-client.js';
 import { FerryEventSchemas } from '../src/events.js';
 
 const sessionId = sampleSession.id;
@@ -27,7 +28,26 @@ const messageId = sampleMessage.id;
 const partId = sampleMessagePart.id;
 const samples = {
   'session.updated': sampleSession satisfies Session,
+  'session.removed': { id: sessionId },
   'session.status': sampleSession satisfies Session,
+  'run.completed': {
+    sessionId,
+    outcome: 'completed',
+    warnings: [],
+    report: {
+      durationMs: 1000,
+      steps: 1,
+      ownerModel: null,
+      modelsUsed: [],
+      switches: [],
+      waits: [],
+      failedAttempts: [],
+      tokens: { input: 0, output: 0, reasoning: 0 },
+      filesChanged: [],
+      outcome: 'completed',
+      warnings: [],
+    },
+  },
   'approval.request': {
     sessionId,
     messageId,
@@ -86,13 +106,79 @@ const samples = {
   },
   'task.updated': sampleTaskRecord satisfies TaskRecord,
   'quota.updated': sampleCapacitySummary satisfies CapacitySummary,
+  'quota.limits.updated': [],
   'provider.updated': sampleProvider satisfies Provider,
+  'providers.check': { id: 'fixture', running: false, cancelled: false, results: [], error: null },
+  'providers.health.updated': {
+    providerId: sampleProvider.id,
+    state: 'healthy',
+    breaker: 'closed',
+    openedAt: null,
+    nextProbeAt: null,
+    lastError: null,
+    keys: [],
+    lockedModels: [],
+    latencyP50Ms: null,
+    latencyP95Ms: null,
+    successRate1h: null,
+  },
   'delegation.updated': sampleDelegationRun satisfies DelegationRun,
   'workspace.updated': sampleWorkspace,
   'workspace.removed': { id: sampleWorkspace.id },
   'settings.updated': sampleSettings,
+  'cloud.status': {
+    storageMode: 'local',
+    configured: false,
+    ownerEmail: null,
+    message: null,
+    auth: { signedIn: false, email: null, userId: null, isOwner: false },
+    sync: { pending: 0, failed: 0, lastError: null, lastFlush: null },
+  } satisfies CloudStatus,
   toast: { kind: 'info', title: 'Ready', body: null },
   'oauth.progress': { type: 'success', id: 'anthropic' },
+  'gateway.request': {
+    id: 'gwreq_1',
+    at: '2026-10-05T10:00:00.000Z',
+    keyId: 'key_1',
+    keyName: 'OpenCode',
+    requestedModel: 'ferry/auto-free',
+    modelRef: 'groq/openai/gpt-oss-120b',
+    providerId: 'groq',
+    status: 'ok',
+    inputTokens: 1200,
+    outputTokens: 300,
+    latencyMs: 840,
+    error: null,
+  },
+  'approvals.pending.updated': { entries: [], updatedAt: '2026-10-05T10:00:00.000Z' },
+  'cliConnections.updated': {
+    id: 'codex-cli',
+    kind: 'codex-cli',
+    providerId: 'codex-cli',
+    upstreamLabel: 'ChatGPT',
+    install: {
+      installed: true,
+      executable: 'codex',
+      version: '0.162.1',
+      installHint: 'Install Codex CLI.',
+    },
+    account: { state: 'not_checked', key: null, label: null, plan: null },
+    verify: { state: 'unverified', modelRef: null, checkedAt: null, message: null },
+    surfaces: { native: false, gateway: false },
+    models: [],
+    usage: {
+      connectionId: 'codex-cli',
+      accountKey: null,
+      state: 'unavailable',
+      source: 'cli',
+      observedAt: null,
+      staleAt: null,
+      windows: [],
+      note: null,
+    },
+    lastChecked: null,
+    discoveryMessage: null,
+  },
 } as const;
 
 describe('Ferry event schemas', () => {

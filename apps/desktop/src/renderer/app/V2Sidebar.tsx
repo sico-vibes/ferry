@@ -1,48 +1,52 @@
-import { useMemo, useState } from 'react';
+import { SkeletonRows } from '@ferry/ui';
+import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useNavigate, useRouterState } from '@tanstack/react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  BookOpen,
   ChevronDown,
-  ChevronLeft,
   CircleHelp,
-  Ellipsis,
+  Cloud,
+  LogIn,
+  LogOut,
+  History,
+  Info,
+  Keyboard,
   MessageSquarePlus,
-  Pin,
+  Network,
   Search,
   Settings,
   Sparkles,
   SunMoon,
   Boxes,
-  Trash2,
-  Pencil,
   X,
 } from 'lucide-react';
 import { FerryMark, UiV2 } from '@ferry/ui';
 import { useFerryClient } from '../data/client';
-import { keys, useCapacity, useSettings } from '../data/queries';
+import { keys, useLimits, useSettings } from '../data/queries';
+import { describeReset, describeWindow, tightestDailyWindow } from '../data/limits';
 import { useUI } from '../state/ui';
 import { useToasts } from '../state/toasts';
-import type { SessionId, SessionStatus } from '@ferry/shared';
 import { useDisplayName } from './useDisplayName';
-
-const sessionStatusLabels: Partial<Record<SessionStatus, string>> = {
-  running: 'Running',
-  awaiting_approval: 'Needs approval',
-  error: 'Error',
-};
+import { useCloudStatus } from './CloudAccount';
+import { SidebarProjects } from './SidebarProjects';
+import { SidebarUpdateRow } from './UpdateBadge';
+import { shouldShowWhatsNew, WhatsNewDialog } from './WhatsNewDialog';
 
 const {
   Avatar,
   AvatarFallback,
-  Button,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
+  DropdownMenuLabel,
+  DropdownMenuShortcut,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
   DialogClose,
   Progress,
@@ -52,22 +56,35 @@ const {
   TooltipTrigger,
 } = UiV2;
 
-export function V2Sidebar({ onNewChat }: { onNewChat: () => void }) {
+function platformName(): string {
+  const platform = navigator.userAgent;
+  return /Mac/i.test(platform) ? 'macOS' : /Linux/i.test(platform) ? 'Linux' : 'Windows';
+}
+
+export function V2Sidebar({
+  onNewChat,
+}: {
+  /** No argument: a chat without a project; a project id: a new chat in that project. */
+  onNewChat: (workspaceId?: string | null) => void;
+}) {
   const client = useFerryClient();
+  const { data: cloud } = useCloudStatus();
+  const cloudSignedIn = cloud?.auth.signedIn === true;
+  const cloudRunning = (cloud?.runningMode ?? cloud?.storageMode) === 'cloud';
   const cache = useQueryClient();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const collapsed = useUI((state) => state.leftCollapsed);
-  const { data: sessions = [] } = useQuery({
-    queryKey: keys.sessions,
-    queryFn: () => client.sessions.list(),
-  });
   const { data: settings } = useSettings();
   const displayName = useDisplayName();
-  const { data: capacity } = useCapacity();
+  const { data: limits = [], isPending: limitsPending } = useLimits();
   const pushToast = useToasts((state) => state.push);
-  const [showAll, setShowAll] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  useEffect(() => {
+    // After an update, show what changed once (never on a fresh install).
+    if (shouldShowWhatsNew(window.ferryHost?.versions.app)) setWhatsNewOpen(true);
+  }, []);
   const { data: systemInfo } = useQuery({
     queryKey: keys.system,
     queryFn: () => client.system.info(),
@@ -81,66 +98,82 @@ export function V2Sidebar({ onNewChat }: { onNewChat: () => void }) {
   const appVersion =
     appInfo?.version ?? (systemInfo?.mock ? systemInfo.version : window.ferryHost?.versions.app);
   const dataFolder = appInfo?.dataDir ?? (systemInfo?.mock ? systemInfo.dataDir : null);
-  const orderedSessions = useMemo(() => {
-    const pinned = sessions
-      .filter((session) => session.pinned)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    const recent = sessions
-      .filter((session) => !session.pinned)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    return [...pinned, ...recent];
-  }, [sessions]);
   const updateTheme = async (theme: 'system' | 'dark' | 'light') => {
     await client.settings.update({ theme });
     await cache.invalidateQueries({ queryKey: keys.settings });
   };
-  const go = (path: '/' | '/library' | '/models' | '/settings') => {
+  const go = (path: '/' | '/models' | '/gateway') => {
     void navigate({ to: path });
   };
-  const activateSession = (id: SessionId, title: string) => {
-    useUI.getState().openTab({ id, title });
-    void navigate({ to: '/s/$sessionId', params: { sessionId: id } });
-  };
-  const count = capacity?.stepsLeftToday ?? 0;
-  const percent = capacity?.percentRemaining ?? 0;
-  const shown = showAll ? orderedSessions : orderedSessions.slice(0, 6);
+  const { data: providers = [], isError: providersUnavailable } = useQuery({
+    queryKey: ['providers'],
+    queryFn: () => client.providers.list(),
+  });
+  const {
+    data: gatewayState,
+    isPending: gatewayPending,
+    isError: gatewayUnavailable,
+  } = useQuery({
+    queryKey: ['gateway-settings'],
+    queryFn: () => client.gateway.settings(),
+    refetchInterval: 5000,
+  });
+  const pausedCount = providers.filter((provider) => provider.pausedReason).length;
+  const keyIssueCount = providers.filter(
+    (provider) => provider.enabled && ['invalid', 'missing'].includes(provider.keyStatus),
+  ).length;
+  const accessIssueCount = providers.filter(
+    (provider) => provider.enabled && provider.freeTierUnsupported,
+  ).length;
+  const tightest = tightestDailyWindow(limits);
   return (
     <TooltipProvider>
       <aside className={`v2-sidebar ${collapsed ? 'is-collapsed' : ''}`} aria-label="App sidebar">
         <div className="v2-brand-row">
-          <FerryMark size={28} variant="brand" />
+          <FerryMark size={collapsed ? 18 : 20} variant="brand" />
           {!collapsed && <span className="v2-brand-name">Ferry</span>}
-          <Button
-            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            aria-expanded={!collapsed}
-            className="v2-collapse"
-            size="icon"
-            variant="ghost"
-            onClick={() => {
-              useUI.getState().toggleLeft();
-            }}
-          >
-            <ChevronLeft className={collapsed ? 'rotate-180' : ''} aria-hidden="true" />
-          </Button>
         </div>
+        {collapsed ? (
+          <NavButton
+            label="Search (Ctrl K)"
+            icon={<Search />}
+            collapsed
+            onClick={() => window.dispatchEvent(new Event('ferry:open-command-palette'))}
+          />
+        ) : (
+          <button
+            aria-label="Search, Ctrl K"
+            className="v2-sidebar-search"
+            onClick={() => window.dispatchEvent(new Event('ferry:open-command-palette'))}
+            type="button"
+          >
+            <Search aria-hidden="true" />
+            <span>Search</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+        )}
         <nav aria-label="Primary" className="v2-primary-nav">
           <NavButton
             label="New chat"
             icon={<MessageSquarePlus />}
             collapsed={collapsed}
-            onClick={onNewChat}
-          />
-          <NavButton
-            label="Library"
-            icon={<BookOpen />}
-            active={pathname.startsWith('/library')}
-            collapsed={collapsed}
             onClick={() => {
-              go('/library');
+              onNewChat(null);
             }}
           />
           <NavButton
             label="Models"
+            indicator={
+              providersUnavailable
+                ? 'Offline'
+                : pausedCount > 0
+                  ? `${String(pausedCount)} paused`
+                  : keyIssueCount > 0
+                    ? 'Check keys'
+                    : accessIssueCount > 0
+                      ? 'Check access'
+                      : undefined
+            }
             icon={<Boxes />}
             active={pathname.startsWith('/models') || pathname.startsWith('/explore')}
             collapsed={collapsed}
@@ -148,133 +181,62 @@ export function V2Sidebar({ onNewChat }: { onNewChat: () => void }) {
               go('/models');
             }}
           />
-          <button
-            className="v2-nav-button v2-search-button"
-            onClick={() => window.dispatchEvent(new Event('ferry:open-command-palette'))}
-            aria-label="Search, Ctrl K"
-          >
-            <Search aria-hidden="true" />
-            {!collapsed && (
-              <>
-                <span>Search</span>
-                <kbd>Ctrl K</kbd>
-              </>
-            )}
-          </button>
+          <NavButton
+            label="Gateway"
+            indicator={
+              gatewayUnavailable
+                ? 'Offline'
+                : gatewayPending
+                  ? 'Checking'
+                  : gatewayState.status.running
+                    ? 'Running'
+                    : 'Stopped'
+            }
+            icon={<Network />}
+            active={pathname.startsWith('/gateway')}
+            collapsed={collapsed}
+            onClick={() => {
+              go('/gateway');
+            }}
+          />
         </nav>
-        {!collapsed && (
-          <section className="v2-chat-list" aria-label="Chats">
-            <div className="v2-section-label">
-              <span>Chats</span>
-            </div>
-            {shown.map((session) => (
-              <div
-                className="v2-chat-row"
-                key={session.id}
-                data-active={pathname === `/s/${session.id}`}
-              >
-                <button
-                  className="v2-chat-open"
-                  aria-current={pathname === `/s/${session.id}` ? 'page' : undefined}
-                  data-session-id={session.id}
-                  onClick={() => {
-                    activateSession(session.id, session.title);
-                  }}
-                  title={session.title}
-                >
-                  <span>{session.title}</span>
-                  {sessionStatusLabels[session.status] && (
-                    <span
-                      aria-label={sessionStatusLabels[session.status]}
-                      className="v2-chat-status-dot"
-                      data-status={session.status}
-                      role="img"
-                    />
-                  )}
-                  {session.pinned && <Pin size={14} role="img" aria-label="Pinned" />}
-                </button>
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <button
-                      className="v2-chat-menu-trigger"
-                      aria-label={`Chat actions for ${session.title}`}
-                    >
-                      <Ellipsis aria-hidden="true" />
-                    </button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end">
-                    <DropdownMenuItem
-                      onSelect={() => {
-                        const title = window.prompt('Rename chat', session.title)?.trim();
-                        if (title) {
-                          void client.sessions.rename(session.id, title).then(async () => {
-                            useUI.getState().renameTab(session.id, title);
-                            await cache.invalidateQueries({ queryKey: keys.sessions });
-                          });
-                        }
-                      }}
-                    >
-                      <Pencil />
-                      Rename
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onSelect={() =>
-                        void client.sessions
-                          .setPinned(session.id, !session.pinned)
-                          .then(() => cache.invalidateQueries({ queryKey: keys.sessions }))
-                      }
-                    >
-                      <Pin />
-                      {session.pinned ? 'Unpin' : 'Pin'}
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      className="text-destructive"
-                      onSelect={() => {
-                        if (window.confirm(`Delete “${session.title}”?`))
-                          void client.sessions.remove(session.id).then(async () => {
-                            await cache.invalidateQueries({ queryKey: keys.sessions });
-                            if (pathname === `/s/${session.id}`) await navigate({ to: '/' });
-                          });
-                      }}
-                    >
-                      <Trash2 />
-                      Delete
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </div>
-            ))}
-            {orderedSessions.length > 6 && (
-              <button
-                className="v2-chat-show-more"
-                onClick={() => {
-                  setShowAll((value) => !value);
-                }}
-              >
-                {showAll ? 'Show less' : 'Show more'}
-              </button>
-            )}
-          </section>
-        )}
+        {!collapsed && <SidebarProjects onNewChat={onNewChat} />}
         {collapsed && <div className="v2-rail-spacer" />}
         <div className="v2-sidebar-bottom">
           {!collapsed && !pathname.startsWith('/models') && (
-            <section className="v2-capacity-card" aria-label="Capacity">
-              <div className="v2-capacity-top">
-                <span>≈ {String(count)} steps left today</span>
-                <span>{String(percent)}%</span>
-              </div>
-              <Progress value={percent} aria-label={`${String(percent)}% capacity remaining`} />
-              <button
-                onClick={() => {
-                  go('/models');
-                }}
-              >
-                Add provider
-              </button>
-            </section>
+            <button
+              aria-label={
+                tightest
+                  ? `${tightest.providerName}: ${describeWindow(tightest.window)}. Open usage`
+                  : 'Open usage'
+              }
+              className="v2-capacity-line"
+              onClick={() => {
+                void navigate({ to: '/models/usage' });
+              }}
+              type="button"
+            >
+              {limitsPending ? (
+                <SkeletonRows rows={1} />
+              ) : tightest ? (
+                <>
+                  <span className="v2-capacity-line-top">
+                    <span className="truncate">{tightest.providerName}</span>
+                    <span className="v2-capacity-line-value">
+                      {describeReset(tightest.window) ??
+                        `${String(Math.round(tightest.share * 100))}% left`}
+                    </span>
+                  </span>
+                  <Progress value={tightest.share * 100} aria-hidden="true" />
+                </>
+              ) : (
+                <span className="v2-capacity-line-top">
+                  <span>Usage and limits</span>
+                </span>
+              )}
+            </button>
           )}
+          {!collapsed && <SidebarUpdateRow />}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <button className="v2-user-row" aria-label="User menu">
@@ -283,50 +245,100 @@ export function V2Sidebar({ onNewChat }: { onNewChat: () => void }) {
                 </Avatar>
                 {!collapsed && (
                   <>
-                    {displayName && <span className="v2-user-name">{displayName}</span>}
+                    <span className="v2-user-labels">
+                      <span className="v2-user-name">{displayName ?? 'Account'}</span>
+                      <span className="v2-user-tier">
+                        {cloudSignedIn
+                          ? 'Ferry Cloud'
+                          : cloudRunning
+                            ? 'Cloud · signed out'
+                            : 'This device'}
+                      </span>
+                    </span>
                     <ChevronDown aria-hidden="true" />
                   </>
                 )}
               </button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" side="top" className="v2-user-menu">
+            <DropdownMenuContent
+              align={collapsed ? 'start' : 'end'}
+              side="top"
+              className="v2-user-menu"
+            >
+              <DropdownMenuLabel className="v2-user-account">
+                {cloudSignedIn
+                  ? (cloud.auth.email ?? 'Ferry Cloud')
+                  : (window.ferryHost?.displayName ?? displayName ?? 'Local account')}
+                <span className="v2-user-account-detail">
+                  {cloudSignedIn
+                    ? cloud.sync.lastError
+                      ? 'Sync error, open Storage & Cloud'
+                      : `${String(cloud.sync.pending)} waiting to sync`
+                    : cloudRunning
+                      ? 'Cloud sync paused until you sign in'
+                      : 'Data stays on this device'}
+                </span>
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
               <DropdownMenuItem
                 onSelect={() => {
-                  go('/settings');
+                  useUI.getState().openSettings('Storage & Cloud');
+                }}
+              >
+                {cloudRunning && !cloudSignedIn ? <LogIn /> : <Cloud />}
+                {cloudRunning && !cloudSignedIn ? 'Sign in to Ferry Cloud' : 'Storage & Cloud'}
+              </DropdownMenuItem>
+              {cloudSignedIn ? (
+                <DropdownMenuItem onSelect={() => void client.cloud.signOut()}>
+                  <LogOut />
+                  Sign out of Ferry Cloud
+                </DropdownMenuItem>
+              ) : null}
+              <DropdownMenuItem
+                onSelect={() => {
+                  useUI.getState().openSettings();
                 }}
               >
                 <Settings />
                 Settings
+                <DropdownMenuShortcut>Ctrl+,</DropdownMenuShortcut>
+              </DropdownMenuItem>
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger>
+                  <SunMoon />
+                  Theme
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="v2-theme-menu">
+                  <DropdownMenuRadioGroup value={settings?.theme ?? 'system'}>
+                    <DropdownMenuRadioItem
+                      value="system"
+                      onSelect={() => void updateTheme('system')}
+                    >
+                      System
+                    </DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="light" onSelect={() => void updateTheme('light')}>
+                      Light
+                    </DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="dark" onSelect={() => void updateTheme('dark')}>
+                      Dark
+                    </DropdownMenuRadioItem>
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+              <DropdownMenuItem
+                onSelect={() => {
+                  window.dispatchEvent(new Event('ferry:show-shortcuts'));
+                }}
+              >
+                <Keyboard />
+                Keyboard shortcuts
+                <DropdownMenuShortcut>Ctrl+/</DropdownMenuShortcut>
               </DropdownMenuItem>
               <DropdownMenuSeparator />
-              <DropdownMenuRadioGroup value={settings?.theme ?? 'system'}>
-                <DropdownMenuRadioItem
-                  value="system"
-                  onSelect={() => {
-                    void updateTheme('system');
-                  }}
-                >
-                  <SunMoon />
-                  Theme: System
-                </DropdownMenuRadioItem>
-                <DropdownMenuRadioItem
-                  value="dark"
-                  onSelect={() => {
-                    void updateTheme('dark');
-                  }}
-                >
-                  Dark
-                </DropdownMenuRadioItem>
-                <DropdownMenuRadioItem
-                  value="light"
-                  onSelect={() => {
-                    void updateTheme('light');
-                  }}
-                >
-                  Light
-                </DropdownMenuRadioItem>
-              </DropdownMenuRadioGroup>
-              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => void navigate({ to: '/models/usage' })}>
+                <History />
+                Usage
+              </DropdownMenuItem>
               <DropdownMenuItem
                 onSelect={() => {
                   void window.ferryHost?.openHelp().catch((error: unknown) => {
@@ -343,11 +355,19 @@ export function V2Sidebar({ onNewChat }: { onNewChat: () => void }) {
               </DropdownMenuItem>
               <DropdownMenuItem
                 onSelect={() => {
-                  setAboutOpen(true);
+                  setWhatsNewOpen(true);
                 }}
               >
                 <Sparkles />
-                About
+                What’s new
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() => {
+                  setAboutOpen(true);
+                }}
+              >
+                <Info />
+                About Ferry
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -357,57 +377,72 @@ export function V2Sidebar({ onNewChat }: { onNewChat: () => void }) {
             <DialogClose aria-label="Close About dialog" autoFocus className="v2-about-close">
               <X aria-hidden="true" />
             </DialogClose>
-            <UiV2.DialogHeader>
-              <UiV2.DialogTitle>About Ferry</UiV2.DialogTitle>
+            <div className="v2-about-hero">
+              <FerryMark size={56} variant="brand" />
+              <UiV2.DialogTitle>Ferry for {platformName()}</UiV2.DialogTitle>
               <UiV2.DialogDescription>
-                Ferry desktop for routing coding work.
+                Version {appVersion ?? 'unavailable'} · {window.ferryHost?.channel ?? 'beta'}
+                {systemInfo?.version && systemInfo.version !== appVersion
+                  ? ` · engine ${systemInfo.version}`
+                  : ''}
               </UiV2.DialogDescription>
-            </UiV2.DialogHeader>
-            <dl className="v2-about-details">
-              <div>
-                <dt>App version</dt>
-                <dd>{appVersion ?? 'Unavailable'}</dd>
-              </div>
-              <div>
-                <dt>Channel</dt>
-                <dd>{window.ferryHost?.channel ?? 'beta'}</dd>
-              </div>
-              <div>
-                <dt>Engine version</dt>
-                <dd>{systemInfo?.version ?? 'Unavailable'}</dd>
-              </div>
-              {dataFolder && (
-                <div className="v2-about-data-folder">
-                  <dt>Data folder</dt>
-                  <dd>{dataFolder}</dd>
-                  {window.ferryHost && (
-                    <UiV2.Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => {
-                        void window.ferryHost
-                          ?.revealDataFolder(dataFolder)
-                          .catch((error: unknown) => {
-                            pushToast({
-                              kind: 'error',
-                              title: 'Data folder could not be revealed',
-                              body: error instanceof Error ? error.message : String(error),
-                            });
+            </div>
+            <div className="v2-about-actions">
+              <UiV2.Button
+                variant="outline"
+                onClick={() => {
+                  void window.ferryHost?.openHelp().catch((error: unknown) => {
+                    pushToast({
+                      kind: 'error',
+                      title: 'Help could not be opened',
+                      body: error instanceof Error ? error.message : String(error),
+                    });
+                  });
+                }}
+              >
+                Help
+              </UiV2.Button>
+              <UiV2.Button
+                variant="outline"
+                onClick={() => {
+                  setAboutOpen(false);
+                  setWhatsNewOpen(true);
+                }}
+              >
+                What’s new
+              </UiV2.Button>
+            </div>
+            {dataFolder && (
+              <p className="v2-about-folder">
+                <span title={dataFolder}>{dataFolder}</span>
+                {window.ferryHost && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void window.ferryHost
+                        ?.revealDataFolder(dataFolder)
+                        .catch((error: unknown) => {
+                          pushToast({
+                            kind: 'error',
+                            title: 'Data folder could not be revealed',
+                            body: error instanceof Error ? error.message : String(error),
                           });
-                      }}
-                    >
-                      Reveal
-                    </UiV2.Button>
-                  )}
-                </div>
-              )}
-              <div>
-                <dt>License</dt>
-                <dd>MIT</dd>
-              </div>
-            </dl>
+                        });
+                    }}
+                  >
+                    Reveal
+                  </button>
+                )}
+              </p>
+            )}
+            <p className="v2-about-license">MIT License</p>
           </UiV2.DialogContent>
         </UiV2.Dialog>
+        <WhatsNewDialog
+          open={whatsNewOpen}
+          onOpenChange={setWhatsNewOpen}
+          appVersion={window.ferryHost?.versions.app}
+        />
       </aside>
     </TooltipProvider>
   );
@@ -415,27 +450,55 @@ export function V2Sidebar({ onNewChat }: { onNewChat: () => void }) {
 
 function NavButton({
   label,
+  indicator,
   icon,
   active,
   collapsed,
   onClick,
 }: {
   label: string;
+  indicator?: string | undefined;
   icon: ReactNode;
   active?: boolean;
   collapsed: boolean;
   onClick: () => void;
 }) {
   const button = (
-    <button className="v2-nav-button" aria-current={active ? 'page' : undefined} onClick={onClick}>
-      {icon}
-      {!collapsed && <span>{label}</span>}
+    <button
+      aria-label={label}
+      className="v2-nav-button"
+      data-status={
+        indicator === 'Running'
+          ? 'success'
+          : indicator === 'Stopped' || indicator === 'Checking'
+            ? 'neutral'
+            : indicator
+              ? 'error'
+              : undefined
+      }
+      data-collapsed={collapsed || undefined}
+      aria-current={active ? 'page' : undefined}
+      onClick={onClick}
+    >
+      <span className="v2-nav-icon" aria-hidden="true">
+        {icon}
+      </span>
+      {!collapsed && <span className="v2-nav-label">{label}</span>}
+      {indicator && (
+        <span
+          aria-label={indicator}
+          className={collapsed ? 'sr-only' : 'v2-nav-status'}
+          role="status"
+        >
+          {indicator}
+        </span>
+      )}
     </button>
   );
-  return collapsed ? (
-    <Tooltip>
+  return collapsed || indicator ? (
+    <Tooltip delayDuration={0}>
       <TooltipTrigger asChild>{button}</TooltipTrigger>
-      <TooltipContent side="right">{label}</TooltipContent>
+      <TooltipContent side="right">{indicator ? `${label}: ${indicator}` : label}</TooltipContent>
     </Tooltip>
   ) : (
     button

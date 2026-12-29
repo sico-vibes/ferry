@@ -1,3 +1,4 @@
+import { providerLimitsFromProviders } from '../limits.js';
 import type { FerryClient } from '../../ferry-client.js';
 import type { HandoffStat, Provider } from '@ferry/shared';
 import type { MockDeps } from './deps.js';
@@ -6,6 +7,10 @@ import type { MockStore } from '../types.js';
 export function createQuotaDomain(_store: MockStore, deps: MockDeps): FerryClient['quota'] {
   const { clock, rng, before, capacity } = deps;
   return {
+    async limits() {
+      await before();
+      return providerLimitsFromProviders(deps.state.providers);
+    },
     async capacity() {
       await before();
       return capacity();
@@ -13,10 +18,10 @@ export function createQuotaDomain(_store: MockStore, deps: MockDeps): FerryClien
     async history(days) {
       await before();
       const providers = ['gemini', 'openrouter', 'nvidia', 'cerebras', 'groq', 'opencode-go'];
-      return Array.from({ length: Math.max(0, Math.min(14, Math.floor(days))) }, (_, d) =>
+      return Array.from({ length: Math.max(0, Math.min(30, Math.floor(days))) }, (_, d) =>
         providers.map((id) => ({
           date: new Date(
-            clock.now().getTime() - (Math.min(14, Math.floor(days)) - d - 1) * 86400000,
+            clock.now().getTime() - (Math.min(30, Math.floor(days)) - d - 1) * 86400000,
           )
             .toISOString()
             .slice(0, 10),

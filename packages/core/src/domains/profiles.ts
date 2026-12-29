@@ -1,8 +1,16 @@
-import { ProfileIdSchema, ProfileSchema, SessionIdSchema, SettingsSchema } from '@ferry/shared';
+import {
+  DIRECT_PROFILE_ID,
+  ProfileIdSchema,
+  ProfileSchema,
+  SessionIdSchema,
+  SettingsSchema,
+} from '@ferry/shared';
 import { DEFAULT_SETTINGS } from '@ferry/config';
 import { BUILTIN_PROFILES } from '@ferry/router';
 import { rpcDomainError, type CoreHost } from '../host.js';
 import type { FerryServices } from '../services.js';
+import { importBenchCoding } from '../coding-quality.js';
+import { applyOptimizedProfile, undoOptimizedProfile } from '../managed-profiles.js';
 
 const savedProfiles = (services: FerryServices) => {
   const value = services.settings.get('profiles');
@@ -18,22 +26,33 @@ export function register(host: CoreHost, services: FerryServices): void {
     const overrides = savedBuiltinOverrides(services);
     return [
       ...BUILTIN_PROFILES.map((base) => {
+        if (base.id === DIRECT_PROFILE_ID) return base;
         const override = overrides.find((item) => item.id === base.id);
-        return override ? ProfileSchema.parse({ ...base, ...override, builtin: true }) : base;
+        return override
+          ? ProfileSchema.parse({
+              ...base,
+              fallbackChain: override.fallbackChain ?? base.fallbackChain,
+              roles: override.roles,
+              builtin: true,
+            })
+          : base;
       }),
       ...savedProfiles(services),
     ];
   };
   host.registerDomain('profiles', {
+    importCodingResults: (value: unknown) => importBenchCoding(services, value),
     list() {
       return list().map((profile) => ProfileSchema.parse(profile));
     },
     save(rawProfile: unknown) {
       const profile = ProfileSchema.parse(rawProfile);
+      if (profile.id === DIRECT_PROFILE_ID)
+        throw rpcDomainError(-32010, 'validation', 'The No profile built-in cannot be edited');
       const builtin = BUILTIN_PROFILES.find((item) => item.id === profile.id);
       if (builtin) {
         const { fallbackChain: _overrideChain, ...candidateSettings } = profile;
-        const { fallbackChain: _baseChain, ...builtinSettings } = builtin;
+        const { fallbackChain: _baseChain, ...builtinSettings } = ProfileSchema.parse(builtin);
         const { roles: _candidateRoles, ...candidateWithoutRoles } = candidateSettings;
         const { roles: _baseRoles, ...builtinWithoutRoles } = builtinSettings;
         if (
@@ -96,6 +115,15 @@ export function register(host: CoreHost, services: FerryServices): void {
       const updated = SettingsSchema.parse({ ...current, activeProfileId: id });
       services.settings.put('global', updated);
       host.emit('settings.updated', updated);
+    },
+    applyOptimized(rawProfile: unknown) {
+      const result = applyOptimizedProfile(services, rawProfile);
+      host.emit('settings.updated', result.settings);
+      return { profile: result.profile, undoId: result.undoId };
+    },
+    undoOptimized(rawUndoId: unknown) {
+      const result = undoOptimizedProfile(services, rawUndoId);
+      host.emit('settings.updated', result.settings);
     },
   });
 }

@@ -6,7 +6,6 @@ import {
   Lightbulb,
   Link,
   Send,
-  Sparkles,
   Square,
   Timer,
 } from 'lucide-react';
@@ -50,6 +49,10 @@ export interface ComposerProps {
     onSelect?: () => void;
   }[];
   profileControl?: ReactNode;
+  /** Shown right after the model/profile control, e.g. a reasoning effort chip. */
+  effortControl?: ReactNode;
+  /** Replaces the built-in workspace chip (e.g. an app-level project menu). */
+  workspaceControl?: ReactNode;
   workspaceName?: string;
   workspaceMenuItems?: { label: string; onSelect: () => void }[];
   onWorkspaceClick?: () => void;
@@ -69,6 +72,8 @@ export function Composer({
   onProfileClick,
   profileMenuItems,
   profileControl,
+  effortControl,
+  workspaceControl,
   workspaceName,
   workspaceMenuItems,
   onWorkspaceClick,
@@ -109,8 +114,8 @@ export function Composer({
   function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      if (running) onStop();
-      else if (value.trim()) onSend();
+      // While the agent works, Enter queues the message into the running turn; it never stops it.
+      if (value.trim()) onSend();
     }
   }
   return (
@@ -129,7 +134,6 @@ export function Composer({
       )}
       <div className="v2-composer">
         <div className="v2-composer-input-row">
-          <Sparkles aria-hidden="true" />
           <textarea
             aria-label="Message Ferry"
             className="v2-composer-input border-0 shadow-none outline-none focus-visible:ring-0"
@@ -183,33 +187,45 @@ export function Composer({
                   <ChevronDown aria-hidden="true" />
                 </button>
               ))}
-            {workspaceName &&
-              (workspaceMenuItems?.length ? (
-                <DropdownMenu
-                  align="start"
-                  clampHeight
-                  trigger={
-                    <button className="v2-composer-tool" type="button">
-                      <FolderOpen aria-hidden="true" />
-                      {workspaceName}
-                      <ChevronDown aria-hidden="true" />
-                    </button>
-                  }
-                  items={workspaceMenuItems}
-                  side="top"
-                />
-              ) : (
-                <button className="v2-composer-tool" onClick={onWorkspaceClick} type="button">
-                  <FolderOpen aria-hidden="true" />
-                  {workspaceName}
-                  <ChevronDown aria-hidden="true" />
-                </button>
-              ))}
+            {effortControl}
+            {workspaceControl ??
+              (workspaceName &&
+                (workspaceMenuItems?.length ? (
+                  <DropdownMenu
+                    align="start"
+                    clampHeight
+                    trigger={
+                      <button className="v2-composer-tool" type="button">
+                        <FolderOpen aria-hidden="true" />
+                        {workspaceName}
+                        <ChevronDown aria-hidden="true" />
+                      </button>
+                    }
+                    items={workspaceMenuItems}
+                    side="top"
+                  />
+                ) : (
+                  <button className="v2-composer-tool" onClick={onWorkspaceClick} type="button">
+                    <FolderOpen aria-hidden="true" />
+                    {workspaceName}
+                    <ChevronDown aria-hidden="true" />
+                  </button>
+                )))}
           </div>
           <div className="v2-composer-send">
-            {running ? (
+            {running && !value.trim() ? (
               <button aria-label="Stop" className="v2-send-button" onClick={onStop} type="button">
                 <Square aria-hidden="true" />
+              </button>
+            ) : running ? (
+              <button
+                aria-label="Send now (the agent reads it at its next step)"
+                className="v2-send-button"
+                onClick={onSend}
+                title="Send now: the agent reads it at its next step"
+                type="button"
+              >
+                <Send aria-hidden="true" />
               </button>
             ) : (
               <button
