@@ -48,4 +48,6 @@ jobs:
       - if: ${{ !cancelled() }}
         run: pnpm --filter @ferry/desktop build
       - if: ${{ !cancelled() }}
+        run: pnpm --filter @ferry/landing build
+      - if: ${{ !cancelled() }}
         run: node apps/desktop/scripts/perf-budget-warn.mjs
